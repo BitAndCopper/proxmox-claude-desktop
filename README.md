@@ -14,7 +14,7 @@ Run this in the **Proxmox VE host shell** (as root):
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/BitAndCopper/proxmox-claude-desktop/main/claude-desktop-vm.sh)"
 ```
 
-Pick **Default** or **Advanced** settings. The script:
+Pick **Default** or **Advanced** settings (Advanced lets you change the ID, resources, network, screen size and Proxmox tags; the default tags are `claude` and `ai`). The script:
 
 1. downloads the official Debian 13 cloud image,
 2. creates a VM (q35, UEFI, CPU type `host`, 4 cores, 8 GiB RAM, 40 GB disk by default),

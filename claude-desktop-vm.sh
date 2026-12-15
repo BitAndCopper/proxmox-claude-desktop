@@ -83,6 +83,7 @@ IPCONFIG="ip=dhcp"
 START_VM="yes"
 DESKTOP_USER="claude"
 GEOMETRY="1920x1080"
+TAGS="claude;ai"
 
 pick_storage() {
   local -a menu=()
@@ -110,8 +111,8 @@ ask() { # ask <title> <prompt> <default>
 }
 
 if whiptail --backtitle "Proxmox VE Helper Scripts" --title "Settings" --yesno \
-  "Use default settings?\n\n  VM ID: ${VMID}\n  Hostname: ${HN}\n  CPU: ${CORES} cores (type host)\n  RAM: ${RAM} MiB\n  Disk: ${DISK}\n  Network: ${BRIDGE}, DHCP\n  Screen: ${GEOMETRY} (resizes to your browser)" \
-  18 64 --yes-button "Default" --no-button "Advanced"; then
+  "Use default settings?\n\n  VM ID: ${VMID}\n  Hostname: ${HN}\n  CPU: ${CORES} cores (type host)\n  RAM: ${RAM} MiB\n  Disk: ${DISK}\n  Network: ${BRIDGE}, DHCP\n  Screen: ${GEOMETRY} (resizes to your browser)\n  Tags: ${TAGS}" \
+  19 64 --yes-button "Default" --no-button "Advanced"; then
   :
 else
   VMID=$(ask "VM ID" "Virtual machine ID" "$VMID") || exit 0
@@ -123,6 +124,7 @@ else
   VLAN=$(ask "VLAN" "VLAN tag (leave empty for none)" "$VLAN") || exit 0
   IPCONFIG=$(ask "IP address" "ip=dhcp, or a static address like: ip=192.168.1.50/24,gw=192.168.1.1" "$IPCONFIG") || exit 0
   GEOMETRY=$(ask "Screen" "Starting desktop size (it follows your browser window)" "$GEOMETRY") || exit 0
+  TAGS=$(ask "Tags" "Proxmox tags, separated by ; (letters, numbers, - and _)" "$TAGS") || exit 0
   if whiptail --backtitle "Proxmox VE Helper Scripts" --title "Start" --yesno "Start the VM when it's created?" 8 50; then
     START_VM="yes"
   else
@@ -138,6 +140,9 @@ fi
 [[ "$DISK" =~ ^[0-9]+G$ ]] || DISK="${DISK%G}G"
 [[ "${DISK%G}" -ge 20 ]] || { msg_error "Disk must be at least 20G."; exit 1; }
 [[ "$GEOMETRY" =~ ^[0-9]+x[0-9]+$ ]] || GEOMETRY="1920x1080"
+# Proxmox tags: lowercase, split on ; , or spaces, keep only valid characters.
+TAGS="$(tr 'A-Z,' 'a-z;' <<<"$TAGS" | tr ' ' ';' | tr -cd 'a-z0-9_;+.-' | sed 's/;;*/;/g; s/^;//; s/;$//')"
+[[ -n "$TAGS" ]] || TAGS="claude"
 
 pick_storage
 msg_ok "Using storage ${BL}${STORAGE}${CL}"
@@ -227,7 +232,7 @@ NET="virtio,bridge=${BRIDGE}"
 qm create "$VMID" \
   --name "$HN" \
   --description "Claude Desktop (official Linux beta) with browser access. Open https://<vm-ip>/ · https://github.com/BitAndCopper/proxmox-claude-desktop" \
-  --tags "claude;community-script" \
+  --tags "$TAGS" \
   --machine q35 --bios ovmf --ostype l26 \
   --cpu "$CPU_TYPE" --cores "$CORES" --memory "$RAM" \
   --scsihw virtio-scsi-single \
