@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" width="160" alt="Claude Desktop VM for Proxmox logo"></p>
+
 # Claude Desktop VM for Proxmox VE
 
 A Proxmox helper script that creates a Debian 13 virtual machine running the
@@ -160,6 +162,7 @@ From the Proxmox host you can run these without logging in, e.g.
 
 - `claude-desktop-vm.sh` runs on the Proxmox host: creates or updates the VM.
 - `guest/claude-vm-setup.sh` runs inside the VM on first boot and on updates.
+- `assets/logo.svg` / `logo.png` is the project logo (regenerate with `python3 assets/make-logo.py`).
 
 ## License
 

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Claude Desktop VM for Proxmox</title>
+  <defs>
+    <clipPath id="left"><rect x="0" y="0" width="256" height="512"/></clipPath>
+    <clipPath id="right"><rect x="256" y="0" width="256" height="512"/></clipPath>
+  </defs>
+  <rect width="512" height="512" rx="104" fill="#16161a"/>
+  <g clip-path="url(#left)">
+    <g stroke="#E57000"><line x1="92" y1="92" x2="420" y2="420" stroke-width="74" stroke-linecap="butt"/><line x1="92" y1="420" x2="420" y2="92" stroke-width="74" stroke-linecap="butt"/></g>
+  </g>
+  <g clip-path="url(#right)" fill="#D97757"><path d="M278.4,261.1 L306.9,87.1 L283.5,81.7 L233.6,250.9Z"/><circle cx="295.2" cy="84.4" r="12.0"/><path d="M274.0,270.3 L358.9,146.2 L340.1,131.2 L238.0,241.7Z"/><circle cx="349.5" cy="138.7" r="12.0"/><path d="M266.0,276.7 L409.0,195.7 L398.6,174.0 L246.0,235.3Z"/><circle cx="403.8" cy="184.8" r="12.0"/><path d="M256.0,279.0 L432.0,268.0 L432.0,244.0 L256.0,233.0Z"/><circle cx="432.0" cy="256.0" r="12.0"/><path d="M246.0,276.7 L385.9,331.9 L396.4,310.3 L266.0,235.3Z"/><circle cx="391.1" cy="321.1" r="12.0"/><path d="M238.0,270.3 L348.9,391.7 L367.6,376.7 L274.0,241.7Z"/><circle cx="358.3" cy="384.2" r="12.0"/><path d="M233.6,261.1 L283.5,430.3 L306.9,424.9 L278.4,250.9Z"/><circle cx="295.2" cy="427.6" r="12.0"/><path d="M233.6,250.9 L210.9,399.6 L234.3,404.9 L278.4,261.1Z"/><circle cx="222.6" cy="402.2" r="12.0"/><path d="M238.0,241.7 L144.4,376.7 L163.1,391.7 L274.0,270.3Z"/><circle cx="153.7" cy="384.2" r="12.0"/><path d="M246.0,235.3 L92.2,321.6 L102.6,343.2 L266.0,276.7Z"/><circle cx="97.4" cy="332.4" r="12.0"/><path d="M256.0,233.0 L106.0,244.0 L106.0,268.0 L256.0,279.0Z"/><circle cx="106.0" cy="256.0" r="12.0"/><path d="M266.0,235.3 L113.4,174.0 L103.0,195.7 L246.0,276.7Z"/><circle cx="108.2" cy="184.8" r="12.0"/><path d="M274.0,241.7 L155.6,110.9 L136.9,125.9 L238.0,270.3Z"/><circle cx="146.3" cy="118.4" r="12.0"/><path d="M278.4,250.9 L234.3,107.1 L210.9,112.4 L233.6,261.1Z"/><circle cx="222.6" cy="109.8" r="12.0"/><circle cx="256" cy="256" r="40"/></g>
+  <line x1="256" y1="70" x2="256" y2="442" stroke="#16161a" stroke-width="26"/>
+  <line x1="256" y1="84" x2="256" y2="428" stroke="#F4F1EA" stroke-width="8" stroke-linecap="round"/>
+</svg>
