@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # settings reach the VM by name via write_env
 # ==============================================================================
 # Claude Desktop VM for Proxmox VE
 #
@@ -66,8 +67,99 @@ command -v pveversion >/dev/null 2>&1 || { msg_error "This does not look like a 
 [[ "$(dpkg --print-architecture)" == "amd64" ]] || { msg_error "Only amd64 Proxmox hosts are supported."; exit 1; }
 command -v whiptail >/dev/null 2>&1 || apt-get install -y whiptail >/dev/null
 
-whiptail --backtitle "Proxmox VE Helper Scripts" --title "$APP" --yesno \
-  "This creates a new Debian 13 VM running Claude Desktop (official Linux beta) on an always-on desktop you open in your browser.\n\nProceed?" 12 72 || exit 0
+# ---------------------------------------------------------------- shared helpers
+# Puts the guest setup script at $1: the copy next to this script, else GitHub.
+get_guest_setup() {
+  local dest=$1 script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo "")"
+  if [[ -n "$script_dir" && -f "${script_dir}/guest/claude-vm-setup.sh" ]]; then
+    cp "${script_dir}/guest/claude-vm-setup.sh" "$dest"
+  else
+    curl -fsSL -o "$dest" "${REPO_RAW}/guest/claude-vm-setup.sh"
+  fi
+  bash -n "$dest"
+}
+
+# Polls /etc/claude-vm-status inside the VM. Sets SETUP_STATE.
+wait_for_setup() {
+  local vmid=$1 out
+  SETUP_STATE="unknown"
+  for _ in $(seq 1 120); do
+    out=$(qm guest exec "$vmid" -- cat /etc/claude-vm-status 2>/dev/null || true)
+    if grep -q READY <<<"$out"; then SETUP_STATE="ready"; return 0; fi
+    if grep -q FAILED <<<"$out"; then SETUP_STATE="failed"; return 0; fi
+    sleep 10
+  done
+}
+
+report_setup() {
+  local vmid=$1
+  case "$SETUP_STATE" in
+  ready) msg_ok "Claude Desktop is installed and the web desktop is running" ;;
+  failed) msg_error "Setup inside the VM failed. See the log with: qm guest exec ${vmid} -- tail -n 40 /var/log/claude-vm-setup.log" ;;
+  *) msg_warn "Setup is still running. Check it with: qm guest exec ${vmid} -- tail -n 20 /var/log/claude-vm-setup.log" ;;
+  esac
+}
+
+# Writes shell-quoted KEY=value lines (safe to `source` inside the VM).
+write_env() { # write_env <file> KEY...
+  local file=$1 key
+  shift
+  : > "$file"
+  for key in "$@"; do printf '%s=%q\n' "$key" "${!key}" >> "$file"; done
+}
+
+# ---------------------------------------------------------------- update mode
+update_existing() {
+  local -a menu=()
+  local id name
+  while read -r id name _; do
+    if qm config "$id" 2>/dev/null | grep -q 'proxmox-claude-desktop'; then
+      menu+=("$id" "$name")
+    fi
+  done < <(qm list | awk 'NR>1 {print $1, $2}')
+  if [[ ${#menu[@]} -eq 0 ]]; then
+    msg_error "No Claude Desktop VMs were found on this node."
+    exit 1
+  fi
+  UPDATE_ID=$(whiptail --backtitle "Proxmox VE Helper Scripts" --title "Update" --menu \
+    "Which VM should be updated?" 16 64 6 "${menu[@]}" 3>&1 1>&2 2>&3) || exit 0
+
+  if ! qm guest cmd "$UPDATE_ID" ping >/dev/null 2>&1; then
+    msg_error "VM ${UPDATE_ID} is not running or its guest agent isn't answering. Start it and try again."
+    exit 1
+  fi
+
+  TS_AUTHKEY=$(whiptail --backtitle "Proxmox VE Helper Scripts" --title "Tailscale (optional)" --passwordbox \
+    "To join your tailnet now, paste a Tailscale auth key. Leave empty to skip." 10 70 3>&1 1>&2 2>&3) || exit 0
+
+  WORK_DIR="$(mktemp -d)"
+  msg_info "Fetching the latest setup script"
+  get_guest_setup "${WORK_DIR}/claude-vm-setup"
+  qm guest exec "$UPDATE_ID" --pass-stdin 1 -- tee /usr/local/sbin/claude-vm-setup.new \
+    < "${WORK_DIR}/claude-vm-setup" >/dev/null
+  if [[ -n "$TS_AUTHKEY" ]]; then
+    write_env "${WORK_DIR}/secrets" TS_AUTHKEY
+    qm guest exec "$UPDATE_ID" --pass-stdin 1 -- bash -c 'umask 077; cat > /root/.claude-vm-secrets' \
+      < "${WORK_DIR}/secrets" >/dev/null
+  fi
+  # shellcheck disable=SC2016  # expands inside the VM
+  qm guest exec "$UPDATE_ID" -- bash -c \
+    'install -m 0755 /usr/local/sbin/claude-vm-setup.new /usr/local/sbin/claude-vm-setup && rm -f /usr/local/sbin/claude-vm-setup.new && echo INSTALLING > /etc/claude-vm-status && systemd-run --collect --unit="claude-vm-update-run-$(date +%s)" /usr/local/sbin/claude-vm-setup --update' >/dev/null
+  msg_ok "Started the update inside VM ${UPDATE_ID}"
+
+  msg_info "Updating Debian, Claude Desktop and the VM setup (a few minutes, Ctrl-C is safe)"
+  wait_for_setup "$UPDATE_ID"
+  report_setup "$UPDATE_ID"
+  [[ "$SETUP_STATE" == "ready" ]] && echo -e "\n  Your open desktop was left running. Quit and reopen Claude to load a new version.\n"
+  exit 0
+}
+
+ACTION=$(whiptail --backtitle "Proxmox VE Helper Scripts" --title "$APP" --menu \
+  "Claude Desktop (official Linux beta) on an always-on desktop you open in your browser.\n\nWhat would you like to do?" 15 72 2 \
+  "new" "Create a new Claude Desktop VM" \
+  "update" "Update or repair an existing one" 3>&1 1>&2 2>&3) || exit 0
+[[ "$ACTION" == "update" ]] && update_existing
 
 # ---------------------------------------------------------------- settings
 NEXTID="$(pvesh get /cluster/nextid)"
@@ -84,6 +176,13 @@ START_VM="yes"
 DESKTOP_USER="claude"
 GEOMETRY="1920x1080"
 TAGS="claude;ai"
+AUTO_UPDATE="yes"
+DEV_TOOLS="yes"
+TS_AUTHKEY=""
+MOUNT_TYPE="none"
+MOUNT_SOURCE=""
+SMB_USER=""
+SMB_PASSWORD=""
 
 pick_storage() {
   local -a menu=()
@@ -111,8 +210,8 @@ ask() { # ask <title> <prompt> <default>
 }
 
 if whiptail --backtitle "Proxmox VE Helper Scripts" --title "Settings" --yesno \
-  "Use default settings?\n\n  VM ID: ${VMID}\n  Hostname: ${HN}\n  CPU: ${CORES} cores (type host)\n  RAM: ${RAM} MiB\n  Disk: ${DISK}\n  Network: ${BRIDGE}, DHCP\n  Screen: ${GEOMETRY} (resizes to your browser)\n  Tags: ${TAGS}" \
-  19 64 --yes-button "Default" --no-button "Advanced"; then
+  "Use default settings?\n\n  VM ID: ${VMID}\n  Hostname: ${HN}\n  CPU: ${CORES} cores (type host)\n  RAM: ${RAM} MiB\n  Disk: ${DISK}\n  Network: ${BRIDGE}, DHCP\n  Screen: ${GEOMETRY} (resizes to your browser)\n  Tags: ${TAGS}\n  Nightly updates: on\n  Claude Code CLI + dev tools: on\n  Tailscale / NAS folder: off (set in Advanced)" \
+  22 70 --yes-button "Default" --no-button "Advanced"; then
   :
 else
   VMID=$(ask "VM ID" "Virtual machine ID" "$VMID") || exit 0
@@ -125,6 +224,34 @@ else
   IPCONFIG=$(ask "IP address" "ip=dhcp, or a static address like: ip=192.168.1.50/24,gw=192.168.1.1" "$IPCONFIG") || exit 0
   GEOMETRY=$(ask "Screen" "Starting desktop size (it follows your browser window)" "$GEOMETRY") || exit 0
   TAGS=$(ask "Tags" "Proxmox tags, separated by ; (letters, numbers, - and _)" "$TAGS") || exit 0
+  if whiptail --backtitle "Proxmox VE Helper Scripts" --title "Updates" --yesno \
+    "Install Debian, Claude Desktop and Claude Code updates automatically every night (around 4 AM VM time)?" 9 70; then
+    AUTO_UPDATE="yes"
+  else
+    AUTO_UPDATE="no"
+  fi
+  if whiptail --backtitle "Proxmox VE Helper Scripts" --title "Dev tools" --yesno \
+    "Install the Claude Code CLI plus git, Node.js, Python and build tools so Claude Code can build things in the VM?" 9 70; then
+    DEV_TOOLS="yes"
+  else
+    DEV_TOOLS="no"
+  fi
+  TS_AUTHKEY=$(whiptail --backtitle "Proxmox VE Helper Scripts" --title "Tailscale (optional)" --passwordbox \
+    "Paste a Tailscale auth key to reach the VM from anywhere without opening ports.\nCreate one at login.tailscale.com > Settings > Keys. Leave empty to skip." 11 74 3>&1 1>&2 2>&3) || exit 0
+  MOUNT_TYPE=$(whiptail --backtitle "Proxmox VE Helper Scripts" --title "Projects folder" --menu \
+    "Mount a folder from your NAS as ~/Projects in the VM?" 13 70 3 \
+    "none" "No, keep projects on the VM disk" \
+    "smb" "SMB / Windows share (//nas/share)" \
+    "nfs" "NFS export (nas:/export/path)" 3>&1 1>&2 2>&3) || exit 0
+  if [[ "$MOUNT_TYPE" == "smb" ]]; then
+    MOUNT_SOURCE=$(ask "SMB share" "Share address, e.g. //192.168.1.10/projects" "//") || exit 0
+    SMB_USER=$(ask "SMB user" "Username for the share" "") || exit 0
+    SMB_PASSWORD=$(whiptail --backtitle "Proxmox VE Helper Scripts" --title "SMB password" --passwordbox \
+      "Password for ${SMB_USER}" 9 64 3>&1 1>&2 2>&3) || exit 0
+  elif [[ "$MOUNT_TYPE" == "nfs" ]]; then
+    MOUNT_SOURCE=$(ask "NFS export" "Export, e.g. 192.168.1.10:/mnt/tank/projects" "") || exit 0
+  fi
+  [[ -n "$MOUNT_SOURCE" && "$MOUNT_SOURCE" != "//" ]] || MOUNT_TYPE="none"
   if whiptail --backtitle "Proxmox VE Helper Scripts" --title "Start" --yesno "Start the VM when it's created?" 8 50; then
     START_VM="yes"
   else
@@ -179,19 +306,16 @@ fi
 WORK_FILE="${WORK_DIR}/claude-desktop.qcow2"
 cp "$CACHE_FILE" "$WORK_FILE"
 
-# Guest setup script: use the copy next to this script, else fetch from GitHub.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo "")"
 GUEST_SETUP="${WORK_DIR}/claude-vm-setup"
-if [[ -n "$SCRIPT_DIR" && -f "${SCRIPT_DIR}/guest/claude-vm-setup.sh" ]]; then
-  cp "${SCRIPT_DIR}/guest/claude-vm-setup.sh" "$GUEST_SETUP"
-else
-  curl -fsSL -o "$GUEST_SETUP" "${REPO_RAW}/guest/claude-vm-setup.sh"
-fi
-bash -n "$GUEST_SETUP"
+get_guest_setup "$GUEST_SETUP"
 
 PASSWORD="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 16)"
-printf '%s' "$PASSWORD" > "${WORK_DIR}/password"
-chmod 600 "${WORK_DIR}/password"
+TAILSCALE="no"
+[[ -n "$TS_AUTHKEY" ]] && TAILSCALE="yes"
+umask 077
+write_env "${WORK_DIR}/secrets" PASSWORD TS_AUTHKEY SMB_PASSWORD
+umask 022
+write_env "${WORK_DIR}/settings.env" DESKTOP_USER GEOMETRY AUTO_UPDATE DEV_TOOLS TAILSCALE MOUNT_TYPE MOUNT_SOURCE SMB_USER
 
 cat > "${WORK_DIR}/claude-vm-setup.service" <<EOF
 [Unit]
@@ -202,8 +326,6 @@ ConditionPathExists=!/var/lib/claude-vm-setup.done
 
 [Service]
 Type=simple
-Environment=DESKTOP_USER=${DESKTOP_USER}
-Environment=GEOMETRY=${GEOMETRY}
 ExecStart=/usr/local/sbin/claude-vm-setup
 TimeoutStartSec=0
 
@@ -217,12 +339,14 @@ virt-customize -q -a "$WORK_FILE" \
   --upload "${GUEST_SETUP}:/usr/local/sbin/claude-vm-setup" \
   --chmod "0755:/usr/local/sbin/claude-vm-setup" \
   --upload "${WORK_DIR}/claude-vm-setup.service:/etc/systemd/system/claude-vm-setup.service" \
-  --upload "${WORK_DIR}/password:/root/.claude-vm-password" \
-  --chmod "0600:/root/.claude-vm-password" \
+  --mkdir /etc/claude-vm \
+  --upload "${WORK_DIR}/settings.env:/etc/claude-vm/settings.env" \
+  --upload "${WORK_DIR}/secrets:/root/.claude-vm-secrets" \
+  --chmod "0600:/root/.claude-vm-secrets" \
   --run-command "systemctl enable claude-vm-setup.service" \
   --run-command "echo INSTALLING > /etc/claude-vm-status" \
   >/dev/null
-rm -f "${WORK_DIR}/password"
+rm -f "${WORK_DIR}/secrets"
 msg_ok "Prepared the image"
 
 # ---------------------------------------------------------------- VM
@@ -275,17 +399,8 @@ fi
 SETUP_STATE="unknown"
 if [[ -n "$VM_IP" ]]; then
   msg_info "Installing the desktop and Claude inside the VM (about 5-15 minutes, Ctrl-C is safe)"
-  for _ in $(seq 1 120); do
-    OUT=$(qm guest exec "$VMID" -- cat /etc/claude-vm-status 2>/dev/null || true)
-    if grep -q READY <<<"$OUT"; then SETUP_STATE="ready"; break; fi
-    if grep -q FAILED <<<"$OUT"; then SETUP_STATE="failed"; break; fi
-    sleep 10
-  done
-  case "$SETUP_STATE" in
-  ready) msg_ok "Claude Desktop is installed and the web desktop is running" ;;
-  failed) msg_error "Setup inside the VM failed. See the log with: qm guest exec ${VMID} -- tail -n 40 /var/log/claude-vm-setup.log" ;;
-  *) msg_warn "Setup is still running. Check it with: qm guest exec ${VMID} -- tail -n 20 /var/log/claude-vm-setup.log" ;;
-  esac
+  wait_for_setup "$VMID"
+  report_setup "$VMID"
 fi
 
 # ---------------------------------------------------------------- summary
@@ -302,6 +417,11 @@ if [[ "$SETUP_STATE" != "ready" ]]; then
   echo -e "  Progress: ${BL}qm guest exec ${VMID} -- tail -n 20 /var/log/claude-vm-setup.log${CL}"
 fi
 echo -e "  ${YW}Your browser will warn about the self-signed certificate; accept it once.${CL}"
+if [[ -n "$TS_AUTHKEY" ]]; then
+  echo -e "  Tailscale : ${BL}https://${HN}.<your-tailnet>.ts.net:8443/${CL} (needs MagicDNS + HTTPS on in Tailscale)"
+fi
+[[ "$MOUNT_TYPE" != "none" ]] && echo -e "  Projects  : ${BL}${MOUNT_SOURCE}${CL} mounted at ~/Projects"
+echo -e "  Update    : re-run this script and pick ${BL}Update${CL}, or ${BL}sudo claude-vm-update${CL} in the VM"
 echo
 echo -e "  ${BOLD}Save the password now, it is not stored on the host.${CL}"
 echo -e "  Change it later inside the VM with: ${BL}sudo claude-vm-passwd${CL}"

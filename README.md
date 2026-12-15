@@ -14,17 +14,24 @@ Run this in the **Proxmox VE host shell** (as root):
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/BitAndCopper/proxmox-claude-desktop/main/claude-desktop-vm.sh)"
 ```
 
-Pick **Default** or **Advanced** settings (Advanced lets you change the ID, resources, network, screen size and Proxmox tags; the default tags are `claude` and `ai`). The script:
+Choose **Create a new Claude Desktop VM**, then **Default** or **Advanced**.
 
-1. downloads the official Debian 13 cloud image,
-2. creates a VM (q35, UEFI, CPU type `host`, 4 cores, 8 GiB RAM, 40 GB disk by default),
-3. on first boot installs XFCE, a TigerVNC display, noVNC + nginx, Firefox and
-   Claude Desktop from [Anthropic's apt repository](https://code.claude.com/docs/en/desktop-linux)
-   (the signing key fingerprint is checked),
-4. prints the web address and a generated password.
+| Setting | Default | Advanced lets you |
+| --- | --- | --- |
+| VM | next free ID, `claude-desktop`, 4 cores (type `host`), 8 GiB RAM, 40 GB disk | change all of these, VLAN, static IP |
+| Proxmox tags | `claude;ai` | set your own |
+| Nightly updates | on | turn off |
+| Claude Code CLI + dev tools | on (git, Node.js, Python, build tools, ripgrep, jq, tmux) | turn off |
+| Tailscale | off | paste an auth key to join your tailnet |
+| Projects folder | `~/Projects` on the VM disk | mount an SMB or NFS share from your NAS there |
 
-First boot takes about 5 to 15 minutes. The script waits and tells you when
-it's ready.
+The script downloads the official Debian 13 cloud image, builds the VM, and on
+first boot installs XFCE, a TigerVNC display, noVNC + nginx, Firefox,
+[Claude Desktop](https://code.claude.com/docs/en/desktop-linux) and
+[Claude Code](https://code.claude.com/docs/en/setup) from Anthropic's apt
+repositories (signing key fingerprints are checked). It waits until everything
+is ready (about 5 to 15 minutes) and prints the web address and a generated
+password.
 
 ## Use it
 
@@ -40,17 +47,68 @@ VM's keyring.
 - Copy and paste between your computer and the VM goes through the noVNC
   clipboard panel (the arrow on the left edge).
 
-## Inside the VM
+## Update
 
-| Command | What it does |
-| --- | --- |
-| `sudo claude-vm-update` | Update Debian and Claude Desktop (Claude does not update itself on Linux) |
-| `sudo claude-vm-passwd` | Change the web/desktop password |
-| `sudo systemctl restart claude-vm-desktop` | Restart the desktop session |
-| `/var/log/claude-vm-setup.log` | First-boot install log |
+- **Automatic:** every night around 4 AM (VM time) Debian, Claude Desktop and
+  Claude Code are updated. A running Claude keeps its version until you quit
+  and reopen it. Log: `/var/log/claude-vm-update.log`.
+- **From Proxmox:** run the install command again and choose **Update or
+  repair an existing one**. It pushes the latest setup script into the VM,
+  re-applies the configuration, upgrades everything and leaves your open
+  desktop running. You can also add Tailscale this way.
+- **Inside the VM:** `sudo claude-vm-update`.
 
-From the Proxmox host you can run these without logging in, e.g.
-`qm guest exec <vmid> -- claude-vm-update`.
+## Tailscale
+
+Create an auth key at login.tailscale.com > Settings > Keys and paste it in
+Advanced settings (or when updating). The VM joins your tailnet under its
+hostname, so you can open `https://<tailscale-ip>/` from your phone or laptop
+anywhere, without opening ports on your router.
+
+If **MagicDNS** and **HTTPS certificates** are on in your Tailscale admin
+console, the VM also serves a real certificate at
+`https://<hostname>.<your-tailnet>.ts.net:8443/` (no browser warning).
+
+## NAS projects folder
+
+Pick SMB or NFS in Advanced settings and the share is mounted at
+`/mnt/projects`, linked as `~/Projects`, so Claude works on files that live on
+your NAS and survive a rebuild of the VM.
+
+- SMB: `//192.168.1.10/projects` plus a username and password (stored in
+  `/etc/claude-vm/smb-credentials`, root only).
+- NFS: `192.168.1.10:/mnt/tank/projects`. Make sure the export allows the VM's
+  IP and that files are writable by uid 1000 (the `claude` user).
+
+To change it later, edit `/etc/claude-vm/settings.env` in the VM and run
+`sudo claude-vm-setup --update`.
+
+## Real certificate with your reverse proxy
+
+If you already run a reverse proxy with a domain, point it at the VM to get a
+proper certificate. The VM keeps its own password, so the proxy only needs to
+forward traffic and allow websockets.
+
+**Nginx Proxy Manager:** add a Proxy Host for e.g. `claude.example.com`,
+scheme `https`, forward host = VM IP, port `443`, turn on **Websockets
+Support**, and request a Let's Encrypt certificate on the SSL tab.
+
+**Caddy:**
+
+```caddy
+claude.example.com {
+    reverse_proxy https://<vm-ip> {
+        transport http {
+            tls_insecure_skip_verify
+        }
+    }
+}
+```
+
+**Traefik:** a router for your host with a service pointing at
+`https://<vm-ip>:443` and a `serversTransport` with `insecureSkipVerify: true`.
+
+Keep it on your LAN or VPN unless you add extra protection (see below).
 
 ## Cowork
 
@@ -66,16 +124,32 @@ If it doesn't, enable it (`options kvm_intel nested=1` or `options kvm_amd neste
 in `/etc/modprobe.d/kvm.conf`), reboot the host, then restart the VM. Give the
 VM 16 GiB RAM if you use Cowork a lot.
 
+## Inside the VM
+
+| Command / file | What it does |
+| --- | --- |
+| `sudo claude-vm-update` | Update Debian, Claude Desktop and Claude Code now |
+| `sudo claude-vm-passwd` | Change the web/desktop password |
+| `sudo claude-vm-setup --update` | Re-apply settings from `/etc/claude-vm/settings.env` |
+| `sudo systemctl restart claude-vm-desktop` | Restart the desktop session |
+| `claude` | Claude Code CLI in the terminal (if dev tools are on) |
+| `/var/log/claude-vm-setup.log` | Setup log |
+
+From the Proxmox host you can run these without logging in, e.g.
+`qm guest exec <vmid> -- claude-vm-update`.
+
 ## Security notes
 
 - Access is HTTPS with a password (nginx basic auth). The VNC server itself only
   listens on `localhost` inside the VM.
-- The certificate is self-signed. Put the VM behind your own reverse proxy
-  (with a real certificate) if you want, but **don't expose it to the internet
-  without extra protection** such as a VPN (Tailscale, WireGuard) or an
-  identity-aware proxy. Anyone with the password controls your Claude.
+- **Don't port-forward it to the internet.** Use Tailscale (above), WireGuard,
+  or an identity-aware proxy (Cloudflare Access, Authentik) for outside access.
+  Anyone with the password controls your Claude.
 - The desktop keyring has an empty password so it can unlock without a console
-  login; the web password is what protects the VM.
+  login; the web password is what protects the VM. Your Claude sign-in token
+  is on the VM disk, so treat VM backups as sensitive.
+- Claude Code runs commands inside this VM, which keeps mistakes away from your
+  other machines. Only mount NAS shares Claude should be able to change.
 
 ## Limitations
 
@@ -84,8 +158,8 @@ VM 16 GiB RAM if you use Cowork a lot.
 
 ## Files
 
-- `claude-desktop-vm.sh` runs on the Proxmox host and builds the VM.
-- `guest/claude-vm-setup.sh` runs once inside the VM on first boot.
+- `claude-desktop-vm.sh` runs on the Proxmox host: creates or updates the VM.
+- `guest/claude-vm-setup.sh` runs inside the VM on first boot and on updates.
 
 ## License
 
