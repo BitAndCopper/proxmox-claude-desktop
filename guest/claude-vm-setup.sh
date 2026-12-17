@@ -364,8 +364,8 @@ server {
     location = / {
         add_header Set-Cookie "claudevm=${WS_TOKEN}; Path=/; Secure; HttpOnly; SameSite=Strict" always;
         add_header Cache-Control "no-store" always;
-        default_type text/html;
-        alias ${WEB_DIR}/index.html;
+        root ${WEB_DIR};
+        try_files /index.html =404;
     }
 
     location = /claude-icon.png {
