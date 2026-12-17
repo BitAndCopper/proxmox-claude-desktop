@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Claude Desktop VM - guest setup (runs INSIDE the VM, as root)
+# Claude Desktop - guest setup (runs INSIDE the LXC container or VM, as root)
 #
-# First boot (claude-vm-setup.service) or update (`claude-vm-setup --update`,
-# pushed by `claude-desktop-vm.sh` -> "Update an existing VM"). Safe to re-run.
+# Run by the Proxmox scripts on install, or as `claude-vm-setup --update`.
+# Safe to re-run.
 #
-#   * desktop user, XFCE inside TigerVNC (localhost only)
-#   * browser access: noVNC behind nginx (HTTPS + password)
-#   * Claude Desktop (official Anthropic apt repo), autostarted
+#   * Claude Desktop (official Anthropic apt repo) as the ONLY thing on a
+#     virtual screen: no desktop, no taskbar, the window always fills the tab
+#   * browser access: a full-window web client behind nginx (HTTPS + password)
 #   * optional: Claude Code CLI + dev tools, nightly updates, Tailscale,
 #     NAS folder (SMB/NFS) mounted as ~/Projects
-#   * Cowork prerequisites (KVM / vhost_vsock)
+#   * Cowork prerequisites (KVM / vhost_vsock) when running in a VM
 #
 # Settings : /etc/claude-vm/settings.env   (written by the Proxmox script)
 # Secrets  : /root/.claude-vm-secrets       (one-shot, deleted after use)
@@ -31,6 +31,8 @@ MOUNT_POINT=/mnt/projects
 
 MODE="firstboot"
 [[ "${1:-}" == "--update" ]] && MODE="update"
+IN_CONTAINER="no"
+systemd-detect-virt --container --quiet 2>/dev/null && IN_CONTAINER="yes"
 
 exec > >(tee -a "$LOG") 2>&1
 trap 'echo "[claude-vm-setup] FAILED at line $LINENO: $BASH_COMMAND"; echo "FAILED" > "$STATUS_FILE"' ERR
@@ -123,8 +125,11 @@ done
 # ------------------------------------------------------------------------------
 log "Installing base packages"
 "${APT[@]}" update
-"${APT[@]}" install qemu-guest-agent curl gnupg ca-certificates openssl sudo
-systemctl enable --now qemu-guest-agent || true
+"${APT[@]}" install curl gnupg ca-certificates openssl sudo
+if [[ "$IN_CONTAINER" == "no" ]]; then
+  "${APT[@]}" install qemu-guest-agent
+  systemctl enable --now qemu-guest-agent || true
+fi
 
 # ------------------------------------------------------------------------------
 # Desktop user
@@ -146,31 +151,35 @@ DESKTOP_GID="$(id -g "$DESKTOP_USER")"
 DESKTOP_HOME="$(getent passwd "$DESKTOP_USER" | cut -d: -f6)"
 
 # ------------------------------------------------------------------------------
-# Desktop (XFCE in TigerVNC) + browser access (noVNC + nginx)
+# Claude-only screen (TigerVNC + kiosk window manager) + browser access
 # ------------------------------------------------------------------------------
-log "Installing XFCE desktop, TigerVNC, noVNC and nginx"
+log "Installing the virtual screen (TigerVNC), web client (noVNC) and nginx"
+# Leftovers from the older full-desktop version are removed on update.
+if dpkg -s xfce4-session >/dev/null 2>&1; then
+  log "Removing the old XFCE desktop"
+  "${APT[@]}" purge xfce4 xfce4-session xfce4-panel xfdesktop4 xfce4-terminal xfce4-notifyd thunar mousepad xfwm4 || true
+  "${APT[@]}" autoremove
+fi
 "${APT[@]}" install --no-install-recommends \
-  xfce4 xfce4-terminal xfce4-notifyd thunar mousepad \
-  dbus-x11 at-spi2-core xdg-utils xauth x11-xserver-utils \
-  tigervnc-standalone-server \
-  novnc websockify nginx \
+  tigervnc-standalone-server novnc websockify nginx \
+  matchbox-window-manager x11-xserver-utils xauth dbus-x11 at-spi2-core xdg-utils \
   gnome-keyring libsecret-1-0 \
   firefox-esr \
-  fonts-dejavu fonts-noto-core fonts-noto-color-emoji \
-  adwaita-icon-theme elementary-xfce-icon-theme
+  fonts-dejavu fonts-noto-core fonts-noto-color-emoji adwaita-icon-theme
 
-# Desktop session launcher: a virtual X display (TigerVNC, localhost only) with
-# XFCE and an unlocked keyring so Claude Desktop can keep you signed in.
-cat > /usr/local/bin/claude-vm-session <<'EOF'
+# The session: a virtual screen (localhost only) with a kiosk window manager
+# that keeps every window full-screen without borders, and Claude Desktop,
+# restarted automatically if it ever quits. The keyring is unlocked with an
+# empty password so Claude stays signed in (the web password protects access).
+# Firefox is installed only for the one-time Claude sign-in; it isn't running
+# otherwise.
+cat > /usr/local/bin/claude-vm-session <<'SESSION'
 #!/usr/bin/env bash
-# Starts the always-on desktop on display :1 (VNC port 5901, localhost only).
 set -u
 GEOMETRY="${GEOMETRY:-1920x1080}"
 export DISPLAY=:1
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 export XDG_SESSION_TYPE=x11
-export XDG_CURRENT_DESKTOP=XFCE
-export XDG_SESSION_DESKTOP=xfce
 export PATH="$HOME/.local/bin:$PATH"
 
 rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 2>/dev/null || true
@@ -179,7 +188,7 @@ Xtigervnc :1 \
   -rfbport 5901 -localhost \
   -SecurityTypes None \
   -AlwaysShared -AcceptSetDesktopSize \
-  -desktop "Claude Desktop" &
+  -desktop "Claude" &
 XPID=$!
 trap 'kill $XPID 2>/dev/null' EXIT
 
@@ -188,19 +197,22 @@ for _ in $(seq 1 100); do
   sleep 0.2
 done
 
-# Keyring: the login keyring has an empty password so it can be unlocked
-# without a console login (the VM is protected by the web password instead).
 exec dbus-run-session -- bash -c '
   eval "$(printf "" | gnome-keyring-daemon --replace --unlock --components=secrets,pkcs11 2>/dev/null)"
   export GNOME_KEYRING_CONTROL
-  exec startxfce4
+  xsetroot -solid "#262624" 2>/dev/null || true
+  matchbox-window-manager -use_titlebar no -use_cursor yes &
+  while true; do
+    claude-desktop
+    sleep 2
+  done
 '
-EOF
+SESSION
 chmod 0755 /usr/local/bin/claude-vm-session
 
 cat > /etc/systemd/system/claude-vm-desktop.service <<EOF
 [Unit]
-Description=Claude Desktop VM - always-on desktop session (TigerVNC :1)
+Description=Claude Desktop (virtual screen :1, shown in the browser)
 After=network-online.target systemd-user-sessions.service user@${DESKTOP_UID}.service remote-fs.target
 Wants=network-online.target
 
@@ -234,40 +246,11 @@ EOF
 # Lingering gives the user a runtime dir (/run/user/UID) without a login.
 loginctl enable-linger "$DESKTOP_USER" || true
 
-# XFCE / autostart tweaks for the desktop user
 install -d -o "$DESKTOP_USER" -g "$DESKTOP_USER" \
-  "$DESKTOP_HOME/.config" "$DESKTOP_HOME/.config/autostart" \
-  "$DESKTOP_HOME/.local" "$DESKTOP_HOME/.local/share" "$DESKTOP_HOME/Desktop"
-
-cat > "$DESKTOP_HOME/.config/autostart/claude-desktop.desktop" <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=Claude
-Comment=Start Claude Desktop when the VM desktop starts
-Exec=claude-desktop
-X-GNOME-Autostart-enabled=true
-EOF
-
-# Nothing in this VM should lock or blank the screen.
-for item in xfce4-screensaver light-locker xscreensaver; do
-  cat > "$DESKTOP_HOME/.config/autostart/${item}.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=${item}
-Hidden=true
-EOF
-done
-
-cat > "$DESKTOP_HOME/Desktop/Claude.desktop" <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=Claude
-Exec=claude-desktop
-Icon=claude-desktop
-Terminal=false
-EOF
-chmod +x "$DESKTOP_HOME/Desktop/Claude.desktop"
-chown -R "$DESKTOP_USER:$DESKTOP_USER" "$DESKTOP_HOME/.config" "$DESKTOP_HOME/.local" "$DESKTOP_HOME/Desktop"
+  "$DESKTOP_HOME/.config" "$DESKTOP_HOME/.local" "$DESKTOP_HOME/.local/share"
+# Old full-desktop autostart entries are not needed any more.
+rm -f "$DESKTOP_HOME/.config/autostart/claude-desktop.desktop" \
+  "$DESKTOP_HOME/.config/autostart/"{xfce4-screensaver,light-locker,xscreensaver}.desktop
 
 # ------------------------------------------------------------------------------
 # nginx: HTTPS + password in front of noVNC
@@ -302,6 +285,59 @@ chown root:www-data "$CONF_DIR/htpasswd"
 chmod 0640 "$CONF_DIR/htpasswd"
 
 NOVNC_ROOT=/usr/share/novnc
+WEB_DIR=/usr/local/share/claude-web
+install -d -m 0755 "$WEB_DIR"
+# Minimal full-window web client: just the Claude window, nothing else.
+cat > "$WEB_DIR/index.html" <<'PAGE'
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude</title>
+<link rel="icon" href="/claude-icon.png">
+<style>
+  html, body { margin: 0; height: 100%; background: #262624; overflow: hidden; }
+  #screen { width: 100%; height: 100%; }
+  #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+            color: #c2c0b6; font: 15px system-ui, sans-serif; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="screen"></div>
+<div id="status">Connecting to Claude…</div>
+<script type="module">
+import RFB from './core/rfb.js';
+const status = document.getElementById('status');
+let rfb;
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  rfb = new RFB(document.getElementById('screen'), `${proto}://${location.host}/websockify`);
+  rfb.resizeSession = true;   // the Claude window follows the size of this tab
+  rfb.scaleViewport = false;
+  rfb.focusOnClick = true;
+  rfb.addEventListener('connect', () => { status.style.display = 'none'; rfb.focus(); });
+  rfb.addEventListener('disconnect', () => {
+    status.textContent = 'Reconnecting…';
+    status.style.display = 'flex';
+    setTimeout(connect, 2000);
+  });
+  // Copy in Claude -> your computer's clipboard
+  rfb.addEventListener('clipboard', (e) => { navigator.clipboard?.writeText(e.detail.text).catch(() => {}); });
+}
+// Your computer's clipboard -> Claude (when the tab gets focus, or on Ctrl/Cmd+V)
+async function pushClipboard() {
+  try { const t = await navigator.clipboard.readText(); if (t && rfb) rfb.clipboardPasteFrom(t); } catch (_) {}
+}
+window.addEventListener('focus', pushClipboard);
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') pushClipboard();
+}, true);
+connect();
+</script>
+</body>
+</html>
+PAGE
 cat > /etc/nginx/sites-available/claude-vm <<EOF
 # Managed by claude-vm-setup. Browser access to the Claude Desktop VM.
 server {
@@ -322,12 +358,18 @@ server {
     root ${NOVNC_ROOT};
     index vnc.html;
 
-    auth_basic           "Claude Desktop VM";
+    auth_basic           "Claude";
     auth_basic_user_file ${CONF_DIR}/htpasswd;
 
     location = / {
         add_header Set-Cookie "claudevm=${WS_TOKEN}; Path=/; Secure; HttpOnly; SameSite=Strict" always;
-        return 302 /vnc.html?autoconnect=true&resize=remote&reconnect=true&reconnect_delay=2000&path=websockify;
+        add_header Cache-Control "no-store" always;
+        default_type text/html;
+        alias ${WEB_DIR}/index.html;
+    }
+
+    location = /claude-icon.png {
+        alias ${WEB_DIR}/claude-icon.png;
     }
 
     location / {
@@ -380,18 +422,29 @@ if [[ "$DEV_TOOLS" == "yes" ]]; then
     nodejs npm ripgrep fd-find jq unzip zip tmux htop tree openssh-client)
 fi
 
-log "Installing Claude Desktop (with Cowork dependencies) ${EXTRA_PKGS[*]:+and dev tools}"
+log "Installing Claude Desktop ${EXTRA_PKGS[*]:+and dev tools}"
 "${APT[@]}" update
-"${APT[@]}" install claude-desktop "${EXTRA_PKGS[@]}"
+if [[ "$IN_CONTAINER" == "yes" ]]; then
+  # Cowork can't run in a container, so skip its QEMU packages.
+  "${APT[@]}" install --no-install-recommends claude-desktop "${EXTRA_PKGS[@]}"
+else
+  "${APT[@]}" install claude-desktop "${EXTRA_PKGS[@]}"
+fi
 [[ "$MODE" == "update" ]] && "${APT[@]}" full-upgrade && "${APT[@]}" autoremove
 
+# Browser tab icon
+ICON="$(find /usr/share/icons/hicolor /usr/share/pixmaps -name 'claude*.png' 2>/dev/null | sort -V | tail -1 || true)"
+[[ -n "$ICON" ]] && cp "$ICON" "$WEB_DIR/claude-icon.png"
+
 # Cowork runs its tasks in a nested QEMU/KVM VM: needs /dev/kvm + vhost_vsock.
-log "Preparing Cowork (KVM / vhost_vsock)"
-usermod -aG kvm "$DESKTOP_USER" || true
-echo vhost_vsock > /etc/modules-load.d/vhost_vsock.conf
-modprobe vhost_vsock 2>/dev/null || log "vhost_vsock could not be loaded now (will retry on next boot)"
-if [[ ! -e /dev/kvm ]]; then
-  log "WARNING: /dev/kvm is missing. Cowork needs CPU type 'host' and nested virtualization on the Proxmox host."
+if [[ "$IN_CONTAINER" == "no" ]]; then
+  log "Preparing Cowork (KVM / vhost_vsock)"
+  usermod -aG kvm "$DESKTOP_USER" || true
+  echo vhost_vsock > /etc/modules-load.d/vhost_vsock.conf
+  modprobe vhost_vsock 2>/dev/null || log "vhost_vsock could not be loaded now (will retry on next boot)"
+  if [[ ! -e /dev/kvm ]]; then
+    log "WARNING: /dev/kvm is missing. Cowork needs CPU type 'host' and nested virtualization on the Proxmox host."
+  fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -424,6 +477,14 @@ if [[ "$MOUNT_TYPE" == "smb" || "$MOUNT_TYPE" == "nfs" ]] && [[ -n "$MOUNT_SOURC
     [[ -d "$DESKTOP_HOME/Projects" ]] && rmdir "$DESKTOP_HOME/Projects" 2>/dev/null || true
     [[ -e "$DESKTOP_HOME/Projects" ]] || ln -s "$MOUNT_POINT" "$DESKTOP_HOME/Projects"
   fi
+elif [[ "$MOUNT_TYPE" == "bind" ]]; then
+  # Folder shared from the Proxmox host (container mount point at /mnt/projects).
+  if [[ ! -L "$DESKTOP_HOME/Projects" ]]; then
+    [[ -d "$DESKTOP_HOME/Projects" ]] && rmdir "$DESKTOP_HOME/Projects" 2>/dev/null || true
+    [[ -e "$DESKTOP_HOME/Projects" ]] || ln -s "$MOUNT_POINT" "$DESKTOP_HOME/Projects"
+  fi
+  sudo -u "$DESKTOP_USER" test -w "$MOUNT_POINT" ||
+    log "WARNING: ${MOUNT_POINT} is not writable by ${DESKTOP_USER}. See 'Shared folder' in the README."
 else
   [[ -L "$DESKTOP_HOME/Projects" ]] && rm -f "$DESKTOP_HOME/Projects"
   install -d -o "$DESKTOP_USER" -g "$DESKTOP_USER" "$DESKTOP_HOME/Projects"
@@ -518,13 +579,13 @@ EOF
 
 cat > /etc/motd <<EOF
 
-  Claude Desktop VM
-  -----------------
-  Web desktop : https://<this-vm-ip>/   (user: ${DESKTOP_USER})
+  Claude Desktop
+  --------------
+  Open        : https://<this-ip>/   (user: ${DESKTOP_USER})
   Update now  : sudo claude-vm-update       (nightly: ${AUTO_UPDATE})
   Password    : sudo claude-vm-passwd
   Settings    : /etc/claude-vm/settings.env, then sudo claude-vm-setup --update
-  Restart GUI : sudo systemctl restart claude-vm-desktop
+  Restart     : sudo systemctl restart claude-vm-desktop
   Logs        : /var/log/claude-vm-setup.log, /var/log/claude-vm-update.log
 
 EOF
@@ -549,4 +610,4 @@ rm -f "$SECRETS_FILE" "$LEGACY_SECRET_FILE"
 touch "$DONE_MARK"
 echo "READY" > "$STATUS_FILE"
 systemctl disable claude-vm-setup.service >/dev/null 2>&1 || true
-log "Setup complete (${MODE}). Open https://<vm-ip>/ in your browser."
+log "Setup complete (${MODE}). Open https://<ip>/ in your browser."

@@ -36,7 +36,7 @@ header() {
 / /___/ / /_/ / /_/ / /_/ /  __/  / /_/ /  __(__  ) ,< / /_/ /_/ / /_/ /
 \____/_/\__,_/\__,_/\__,_/\___/  /_____/\___/____/_/|_|\__/\____/ .___/
                                                                /_/
-         Proxmox VM  ·  browser access  ·  Claude Desktop (Linux beta)
+      Claude Desktop in your browser · Proxmox VM (with Cowork)
 EOF
 }
 
@@ -94,7 +94,7 @@ wait_for_setup() {
 report_setup() {
   local vmid=$1
   case "$SETUP_STATE" in
-  ready) msg_ok "Claude Desktop is installed and the web desktop is running" ;;
+  ready) msg_ok "Claude Desktop is installed and running" ;;
   failed) msg_error "Setup inside the VM failed. See the log with: qm guest exec ${vmid} -- tail -n 40 /var/log/claude-vm-setup.log" ;;
   *) msg_warn "Setup is still running. Check it with: qm guest exec ${vmid} -- tail -n 20 /var/log/claude-vm-setup.log" ;;
   esac
@@ -150,12 +150,12 @@ update_existing() {
   msg_info "Updating Debian, Claude Desktop and the VM setup (a few minutes, Ctrl-C is safe)"
   wait_for_setup "$UPDATE_ID"
   report_setup "$UPDATE_ID"
-  [[ "$SETUP_STATE" == "ready" ]] && echo -e "\n  Your open desktop was left running. Quit and reopen Claude to load a new version.\n"
+  [[ "$SETUP_STATE" == "ready" ]] && echo -e "\n  Claude was left running. Quit and reopen Claude to load a new version.\n"
   exit 0
 }
 
 ACTION=$(whiptail --backtitle "Proxmox VE Helper Scripts" --title "$APP" --menu \
-  "Claude Desktop (official Linux beta) on an always-on desktop you open in your browser.\n\nWhat would you like to do?" 15 72 2 \
+  "Claude Desktop (official Linux beta) in a VM, so Cowork works. Open its address and the browser tab is just Claude.\n\nFor a lighter setup without Cowork, use claude-desktop.sh (container) instead.\n\nWhat would you like to do?" 17 76 2 \
   "new" "Create a new Claude Desktop VM" \
   "update" "Update or repair an existing one" 3>&1 1>&2 2>&3) || exit 0
 [[ "$ACTION" == "update" ]] && update_existing
@@ -407,7 +407,7 @@ URL="https://${VM_IP:-<vm-ip>}/"
 echo
 echo -e "${BOLD}${GN}${APP} created${CL}"
 echo -e "  VM ID     : ${BL}${VMID}${CL}  (${HN})"
-echo -e "  Web       : ${BL}${URL}${CL}"
+echo -e "  Open      : ${BL}${URL}${CL}"
 echo -e "  User      : ${BL}${DESKTOP_USER}${CL}"
 echo -e "  Password  : ${BL}${PASSWORD}${CL}"
 echo
