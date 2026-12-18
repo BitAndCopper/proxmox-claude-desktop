@@ -123,7 +123,7 @@ command -v pct >/dev/null 2>&1 || { msg_error "This does not look like a Proxmox
 command -v whiptail >/dev/null 2>&1 || apt-get install -y whiptail >/dev/null
 
 # ---------------------------------------------------------------- update mode
-update_existing() {
+pick_ct() { # pick_ct <prompt>: prints the chosen Claude container ID
   local -a menu=()
   local id name
   while read -r id name; do
@@ -132,12 +132,27 @@ update_existing() {
     fi
   done < <(pct list | awk 'NR>1 {print $1, $NF}')
   if [[ ${#menu[@]} -eq 0 ]]; then
-    msg_error "No Claude Desktop containers were found on this node."
+    msg_error "No Claude Desktop containers were found on this node." >&2
     exit 1
   fi
+  whiptail --backtitle "$BT" --title "$APP" --menu "$1" 16 64 6 "${menu[@]}" 3>&1 1>&2 2>&3
+}
+
+reset_password() {
+  local uid ip port
+  uid=$(pick_ct "Which container's login password should be reset?") || exit 0
+  [[ "$(pct status "$uid" | awk '{print $2}')" == "running" ]] || pct start "$uid"
+  wait_for_network "$uid"
+  pct exec "$uid" -- claude-vm-passwd
+  ip=$(ct_ip "$uid")
+  port=$(pct exec "$uid" -- grep -oP "^WEB_PORT='?\K[0-9]+" /etc/claude-vm/settings.env 2>/dev/null || true)
+  msg_ok "Password cleared. Open https://${ip:-<container-ip>}:${port:-8484}/ and choose a new one."
+  exit 0
+}
+
+update_existing() {
   local uid
-  uid=$(whiptail --backtitle "$BT" --title "Update" --menu "Which container should be updated?" 16 64 6 \
-    "${menu[@]}" 3>&1 1>&2 2>&3) || exit 0
+  uid=$(pick_ct "Which container should be updated?") || exit 0
 
   TS_AUTHKEY=$(whiptail --backtitle "$BT" --title "Tailscale (optional)" --passwordbox \
     "To join your tailnet now, paste a Tailscale auth key. Leave empty to skip." 10 70 3>&1 1>&2 2>&3) || exit 0
@@ -165,10 +180,12 @@ update_existing() {
 }
 
 ACTION=$(whiptail --backtitle "$BT" --title "$APP" --menu \
-  "Claude Desktop (official Linux beta) running as a service. Open its address and the browser tab is just Claude.\n\nWhat would you like to do?" 15 74 2 \
+  "Claude Desktop (official Linux beta) running as a service. Open its address and the browser tab is just Claude.\n\nWhat would you like to do?" 16 74 3 \
   "new" "Create a new Claude container" \
-  "update" "Update or repair an existing one" 3>&1 1>&2 2>&3) || exit 0
+  "update" "Update or repair an existing one" \
+  "password" "Reset the web login password" 3>&1 1>&2 2>&3) || exit 0
 [[ "$ACTION" == "update" ]] && update_existing
+[[ "$ACTION" == "password" ]] && reset_password
 
 # ---------------------------------------------------------------- settings
 CTID="$(pvesh get /cluster/nextid)"

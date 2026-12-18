@@ -57,6 +57,9 @@ warning once.
   whoever opens the page first sets it.
 - **After that:** a login page asks for the password, then the tab shows
   Claude, filling the whole window. You stay logged in for 30 days per browser.
+- **Forgot the password?** Run the install command again and pick **Reset the
+  web login password**, or run `pct exec <ctid> -- claude-vm-passwd` on the
+  Proxmox host. The next visit asks you to create a new one.
 
 - **First Claude sign-in:** Claude opens a browser window for the sign-in. When it's
   done and you're back in Claude, close that browser with **Ctrl+Q**. The
