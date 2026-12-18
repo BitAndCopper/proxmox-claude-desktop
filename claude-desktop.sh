@@ -186,14 +186,15 @@ GEOMETRY="1920x1080"
 AUTO_UPDATE="yes"
 DEV_TOOLS="no"
 TS_AUTHKEY=""
+WEB_PORT="8484"
 HOST_FOLDER=""
 MOUNT_TYPE="none"
 MOUNT_SOURCE=""
 SMB_USER=""
 
 if whiptail --backtitle "$BT" --title "Settings" --yesno \
-  "Use default settings?\n\n  Container ID: ${CTID}\n  Hostname: ${HN}\n  CPU: ${CORES} cores   RAM: ${RAM} MiB   Disk: ${DISK} GB\n  Network: ${BRIDGE}, DHCP\n  Tags: ${TAGS}\n  Nightly updates: on\n  Claude Code CLI + dev tools: off\n  Tailscale / shared folder: off (set in Advanced)" \
-  19 70 --yes-button "Default" --no-button "Advanced"; then
+  "Use default settings?\n\n  Container ID: ${CTID}\n  Hostname: ${HN}\n  CPU: ${CORES} cores   RAM: ${RAM} MiB   Disk: ${DISK} GB\n  Network: ${BRIDGE}, DHCP\n  Tags: ${TAGS}\n  Web page: https://<ip>:${WEB_PORT}/\n  Nightly updates: on\n  Claude Code CLI + dev tools: off\n  Tailscale / shared folder: off (set in Advanced)" \
+  20 70 --yes-button "Default" --no-button "Advanced"; then
   :
 else
   CTID=$(ask "Container ID" "Container ID" "$CTID") || exit 0
@@ -208,6 +209,7 @@ else
     GW=$(ask "Gateway" "Gateway, e.g. 192.168.1.1" "") || exit 0
   fi
   TAGS=$(ask "Tags" "Proxmox tags, separated by ;" "$TAGS") || exit 0
+  WEB_PORT=$(ask "Web port" "Port for the web page (https://<ip>:PORT/)" "$WEB_PORT") || exit 0
   if whiptail --backtitle "$BT" --title "Updates" --yesno \
     "Install Debian and Claude Desktop updates automatically every night (around 4 AM)?" 9 70; then
     AUTO_UPDATE="yes"
@@ -234,6 +236,8 @@ DISK="${DISK%G}"
 [[ "$DISK" =~ ^[0-9]+$ && "$DISK" -ge 8 ]] || { msg_error "Disk must be at least 8 GB."; exit 1; }
 TAGS="$(tr 'A-Z,' 'a-z;' <<<"$TAGS" | tr ' ' ';' | tr -cd 'a-z0-9_;+.-' | sed 's/;;*/;/g; s/^;//; s/;$//')"
 [[ -n "$TAGS" ]] || TAGS="claude"
+[[ "$WEB_PORT" =~ ^[0-9]+$ && "$WEB_PORT" -ge 1 && "$WEB_PORT" -le 65535 && "$WEB_PORT" != "8443" ]] ||
+  { msg_error "Web port must be 1-65535 (8443 is used by the Tailscale address)."; exit 1; }
 if [[ -n "$HOST_FOLDER" ]]; then
   [[ -d "$HOST_FOLDER" ]] || { msg_error "Host folder ${HOST_FOLDER} does not exist."; exit 1; }
   MOUNT_TYPE="bind"
@@ -279,7 +283,7 @@ if [[ "$IP" == "dhcp" ]]; then NET+=",ip=dhcp"; else NET+=",ip=${IP}"; [[ -n "$G
 msg_info "Creating container ${CTID} (${HN})"
 pct create "$CTID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE}" \
   --hostname "$HN" \
-  --description "Claude Desktop in your browser: https://<ip>/ · https://github.com/BitAndCopper/${MARKER}" \
+  --description "Claude Desktop in your browser: https://<ip>:${WEB_PORT}/ · https://github.com/BitAndCopper/${MARKER}" \
   --tags "$TAGS" \
   --cores "$CORES" --memory "$RAM" --swap 512 \
   --rootfs "${STORAGE}:${DISK}" \
@@ -300,14 +304,13 @@ msg_ok "Container is online"
 # ---------------------------------------------------------------- install
 WORK_DIR="$(mktemp -d)"
 get_guest_setup "${WORK_DIR}/claude-vm-setup"
-PASSWORD="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 16)"
 TAILSCALE="no"
 [[ -n "$TS_AUTHKEY" ]] && TAILSCALE="yes"
 umask 077
 SMB_PASSWORD=""
-write_env "${WORK_DIR}/secrets" PASSWORD TS_AUTHKEY SMB_PASSWORD
+write_env "${WORK_DIR}/secrets" TS_AUTHKEY SMB_PASSWORD
 umask 022
-write_env "${WORK_DIR}/settings.env" DESKTOP_USER GEOMETRY AUTO_UPDATE DEV_TOOLS TAILSCALE MOUNT_TYPE MOUNT_SOURCE SMB_USER
+write_env "${WORK_DIR}/settings.env" DESKTOP_USER GEOMETRY AUTO_UPDATE DEV_TOOLS TAILSCALE MOUNT_TYPE MOUNT_SOURCE SMB_USER WEB_PORT
 
 pct exec "$CTID" -- mkdir -p /etc/claude-vm
 pct push "$CTID" "${WORK_DIR}/claude-vm-setup" /usr/local/sbin/claude-vm-setup --perms 0755
@@ -324,13 +327,12 @@ msg_ok "Claude Desktop is installed and running"
 CT_IP="$(ct_ip "$CTID" || true)"
 echo
 echo -e "${BOLD}${GN}${APP} is ready${CL}"
-echo -e "  Open      : ${BL}https://${CT_IP:-<container-ip>}/${CL}"
-echo -e "  User      : ${BL}${DESKTOP_USER}${CL}"
-echo -e "  Password  : ${BL}${PASSWORD}${CL}"
+echo -e "  Open      : ${BL}https://${CT_IP:-<container-ip>}:${WEB_PORT}/${CL}"
 echo -e "  Container : ${CTID} (${HN})"
 echo
-echo -e "  ${YW}Your browser warns about the self-signed certificate once; accept it."
-echo -e "  The first time, sign in to Claude in the window that opens.${CL}"
+echo -e "  ${YW}Open the link. Your browser warns about the self-signed certificate once;"
+echo -e "  accept it. The first visit asks you to create your password, then you"
+echo -e "  sign in to Claude in the window that opens.${CL}"
 if [[ -n "$TS_AUTHKEY" ]]; then
   echo -e "  Tailscale : ${BL}https://${HN}.<your-tailnet>.ts.net:8443/${CL} (needs MagicDNS + HTTPS on in Tailscale)"
 fi
@@ -339,6 +341,4 @@ if [[ -n "$HOST_FOLDER" ]]; then
   echo -e "              If Claude can't write there, run on the host: ${BL}chown -R 101000:101000 ${HOST_FOLDER}${CL}"
 fi
 echo -e "  Update    : run this script again and pick ${BL}Update${CL}"
-echo
-echo -e "  ${BOLD}Save the password now, it is not stored on the host.${CL}"
 echo

@@ -57,23 +57,21 @@ TAILSCALE="no"
 MOUNT_TYPE="none"
 MOUNT_SOURCE=""
 SMB_USER=""
+WEB_PORT="8484"
 install -d -m 0755 "$CONF_DIR"
 # shellcheck disable=SC1090
 [[ -f "$SETTINGS_FILE" ]] && source "$SETTINGS_FILE"
 
-PASSWORD=""
 TS_AUTHKEY=""
 SMB_PASSWORD=""
 if [[ -f "$SECRETS_FILE" ]]; then
   # shellcheck disable=SC1090
   source "$SECRETS_FILE"
-elif [[ -s "$LEGACY_SECRET_FILE" ]]; then
-  PASSWORD="$(cat "$LEGACY_SECRET_FILE")"
 fi
 
 save_settings() {
   cat > "$SETTINGS_FILE" <<EOF
-# Claude Desktop VM settings. Edit, then run: sudo claude-vm-setup --update
+# Claude Desktop VM settings. Edit, then run: claude-vm-setup --update
 DESKTOP_USER=${DESKTOP_USER@Q}
 GEOMETRY=${GEOMETRY@Q}
 AUTO_UPDATE=${AUTO_UPDATE@Q}
@@ -82,6 +80,7 @@ TAILSCALE=${TAILSCALE@Q}
 MOUNT_TYPE=${MOUNT_TYPE@Q}
 MOUNT_SOURCE=${MOUNT_SOURCE@Q}
 SMB_USER=${SMB_USER@Q}
+WEB_PORT=${WEB_PORT@Q}
 EOF
   chmod 0644 "$SETTINGS_FILE"
 }
@@ -125,7 +124,7 @@ done
 # ------------------------------------------------------------------------------
 log "Installing base packages"
 "${APT[@]}" update
-"${APT[@]}" install curl gnupg ca-certificates openssl sudo
+"${APT[@]}" install curl gnupg ca-certificates openssl sudo python3
 if [[ "$IN_CONTAINER" == "no" ]]; then
   "${APT[@]}" install qemu-guest-agent
   systemctl enable --now qemu-guest-agent || true
@@ -137,15 +136,9 @@ fi
 if ! id "$DESKTOP_USER" >/dev/null 2>&1; then
   log "Creating user $DESKTOP_USER"
   useradd -m -s /bin/bash "$DESKTOP_USER"
-  if [[ -z "$PASSWORD" ]]; then
-    log "No password handed over by the installer, generating one (see /root/claude-vm-password.txt)"
-    PASSWORD="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 16)"
-    printf '%s\n' "$PASSWORD" > /root/claude-vm-password.txt
-    chmod 0600 /root/claude-vm-password.txt
-  fi
 fi
-[[ -n "$PASSWORD" ]] && echo "${DESKTOP_USER}:${PASSWORD}" | chpasswd
-usermod -aG sudo "$DESKTOP_USER"
+# The web login page has its own password, set in the browser on first visit.
+# Admin work happens as root (pct enter / qm terminal), so this user has none.
 DESKTOP_UID="$(id -u "$DESKTOP_USER")"
 DESKTOP_GID="$(id -g "$DESKTOP_USER")"
 DESKTOP_HOME="$(getent passwd "$DESKTOP_USER" | cut -d: -f6)"
@@ -169,8 +162,9 @@ fi
 
 # The session: a virtual screen (localhost only) with a kiosk window manager
 # that keeps every window full-screen without borders, and Claude Desktop,
-# restarted automatically if it ever quits. The keyring is unlocked with an
-# empty password so Claude stays signed in (the web password protects access).
+# restarted automatically if it ever quits. Claude keeps its sign-in in a
+# keyring without its own password, so it never asks for one (the login page
+# protects access).
 # Firefox is installed only for the one-time Claude sign-in; it isn't running
 # otherwise.
 cat > /usr/local/bin/claude-vm-session <<'SESSION'
@@ -198,12 +192,12 @@ for _ in $(seq 1 100); do
 done
 
 exec dbus-run-session -- bash -c '
-  eval "$(printf "" | gnome-keyring-daemon --replace --unlock --components=secrets,pkcs11 2>/dev/null)"
+  eval "$(gnome-keyring-daemon --start --components=secrets,pkcs11 2>/dev/null)"
   export GNOME_KEYRING_CONTROL
   xsetroot -solid "#262624" 2>/dev/null || true
   matchbox-window-manager -use_titlebar no -use_cursor yes &
   while true; do
-    claude-desktop
+    claude-desktop --password-store=gnome-libsecret
     sleep 2
   done
 '
@@ -248,6 +242,20 @@ loginctl enable-linger "$DESKTOP_USER" || true
 
 install -d -o "$DESKTOP_USER" -g "$DESKTOP_USER" \
   "$DESKTOP_HOME/.config" "$DESKTOP_HOME/.local" "$DESKTOP_HOME/.local/share"
+
+# Keyring with no password of its own, so nothing ever pops up asking for one.
+# An older password-protected keyring is moved aside.
+KEYRINGS="$DESKTOP_HOME/.local/share/keyrings"
+install -d -o "$DESKTOP_USER" -g "$DESKTOP_USER" -m 0700 "$KEYRINGS"
+if [[ -f "$KEYRINGS/login.keyring" ]] && head -c 12 "$KEYRINGS/login.keyring" | grep -q '^GnomeKeyring'; then
+  mv "$KEYRINGS/login.keyring" "$KEYRINGS/login.keyring.old-$(date +%s)"
+fi
+if [[ ! -f "$KEYRINGS/login.keyring" ]]; then
+  printf '[keyring]\ndisplay-name=Login\nctime=0\nmtime=0\nlock-on-idle=false\nlock-after=false\n' > "$KEYRINGS/login.keyring"
+fi
+printf 'login' > "$KEYRINGS/default"
+chown "$DESKTOP_USER:$DESKTOP_USER" "$KEYRINGS/login.keyring" "$KEYRINGS/default"
+chmod 0600 "$KEYRINGS/login.keyring" "$KEYRINGS/default"
 # Old full-desktop autostart entries are not needed any more.
 rm -f "$DESKTOP_HOME/.config/autostart/claude-desktop.desktop" \
   "$DESKTOP_HOME/.config/autostart/"{xfce4-screensaver,light-locker,xscreensaver}.desktop
@@ -263,26 +271,317 @@ if [[ ! -f "$CONF_DIR/tls.key" ]]; then
   chmod 0600 "$CONF_DIR/tls.key"
 fi
 
-# Cookie that guards the websocket (some browsers do not resend basic-auth
-# credentials on websocket upgrades; cookies always work).
-if [[ ! -s "$CONF_DIR/ws-token" ]]; then
-  openssl rand -hex 32 > "$CONF_DIR/ws-token"
-  chmod 0600 "$CONF_DIR/ws-token"
-fi
-WS_TOKEN="$(cat "$CONF_DIR/ws-token")"
+# Login page service (password only, like Pi-hole). nginx checks every request
+# against it, so nothing is reachable before you sign in. The first visit asks
+# you to create the password.
+install -d -m 0755 /usr/local/lib/claude-vm
+cat > /usr/local/lib/claude-vm/claude-web-auth <<'AUTHPY'
+#!/usr/bin/env python3
+"""Claude Desktop - web login service.
 
-if [[ -n "$PASSWORD" || ! -s "$CONF_DIR/htpasswd" ]]; then
-  if [[ -z "$PASSWORD" ]]; then
-    PASSWORD="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 16)"
-    printf '%s\n' "$PASSWORD" > /root/claude-vm-password.txt
-    chmod 0600 /root/claude-vm-password.txt
-    echo "${DESKTOP_USER}:${PASSWORD}" | chpasswd
-    log "Generated a new web password (see /root/claude-vm-password.txt)"
-  fi
-  printf '%s:%s\n' "$DESKTOP_USER" "$(openssl passwd -apr1 "$PASSWORD")" > "$CONF_DIR/htpasswd"
-fi
-chown root:www-data "$CONF_DIR/htpasswd"
-chmod 0640 "$CONF_DIR/htpasswd"
+A login page (password only, like Pi-hole) in front of the Claude screen. On
+the very first visit, when no password exists yet, it asks you to create one.
+nginx asks GET /_auth on every request (auth_request); this service answers 200
+for a valid session cookie and 401 otherwise. Only the Python standard library.
+
+  claude-web-auth serve      run the service (127.0.0.1:6081)
+  claude-web-auth reset      forget the password: the next visit asks for a new one
+"""
+import hashlib
+import hmac
+import html
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
+
+LISTEN = ("127.0.0.1", 6081)
+COOKIE = "claude_session"
+SESSION_DAYS = 30
+ITERATIONS = 310_000
+MIN_LENGTH = 8
+STATE_DIR = os.environ.get("STATE_DIRECTORY", "/var/lib/claude-web-auth")
+HASH_FILE = os.path.join(STATE_DIR, "web-password")
+SESSIONS_FILE = os.path.join(STATE_DIR, "sessions.json")
+
+LOCK = threading.Lock()
+FAILS = {}  # ip -> [count, first_failure_time]
+SESSIONS = {}
+
+
+def make_hash(password: str) -> str:
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), ITERATIONS).hex()
+    return f"pbkdf2_sha256${ITERATIONS}${salt}${digest}"
+
+
+def password_is_set() -> bool:
+    try:
+        return os.path.getsize(HASH_FILE) > 0
+    except OSError:
+        return False
+
+
+def check_password(password: str) -> bool:
+    try:
+        with open(HASH_FILE) as fh:
+            _, iters, salt, digest = fh.read().strip().split("$")
+    except (OSError, ValueError):
+        return False
+    test = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(iters)).hex()
+    return hmac.compare_digest(test, digest)
+
+
+def write_atomic(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def load_sessions() -> dict:
+    try:
+        with open(SESSIONS_FILE) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    now = time.time()
+    return {k: v for k, v in data.items() if v > now}
+
+
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude · {title}</title><link rel="icon" href="/claude-icon.png">
+<style>
+  :root {{ color-scheme: dark; }}
+  html, body {{ height: 100%; margin: 0; }}
+  body {{ display: flex; align-items: center; justify-content: center; background: #262624;
+         font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color: #e8e6dc; }}
+  form {{ width: min(340px, 88vw); background: #30302e; border: 1px solid #3e3e3a; border-radius: 16px;
+          padding: 32px 28px 28px; box-shadow: 0 10px 40px rgba(0,0,0,.35); text-align: center; }}
+  img {{ width: 56px; height: 56px; }}
+  h1 {{ font-size: 20px; font-weight: 600; margin: 14px 0 4px; }}
+  p {{ margin: 0 0 22px; color: #a8a69c; font-size: 14px; }}
+  input {{ box-sizing: border-box; width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid #4a4a45;
+           background: #262624; color: #e8e6dc; font-size: 15px; outline: none; margin-top: 10px; }}
+  input:focus {{ border-color: #d97757; }}
+  button {{ width: 100%; margin-top: 16px; padding: 11px; border: 0; border-radius: 10px; background: #d97757;
+            color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; }}
+  button:hover {{ background: #c6613f; }}
+  .err {{ color: #f0a08a; font-size: 13px; margin: 12px 0 0; min-height: 1em; }}
+</style></head>
+<body>
+<form method="post" action="{action}">
+  <img src="/claude-icon.png" alt="" onerror="this.style.display='none'">
+  <h1>{heading}</h1>
+  <p>{intro}</p>
+  {fields}
+  <button type="submit">{button}</button>
+  <div class="err">{error}</div>
+</form>
+</body></html>
+"""
+
+LOGIN = dict(
+    title="Sign in", action="/login", heading="Claude", intro="Enter your password to open Claude",
+    button="Sign in",
+    fields='<input type="password" name="password" placeholder="Password" '
+           'autocomplete="current-password" autofocus required>',
+)
+SETUP = dict(
+    title="Welcome", action="/setup", heading="Welcome to Claude",
+    intro=f"Create a password for this page. You'll use it to open Claude from any browser "
+          f"(at least {MIN_LENGTH} characters).",
+    button="Create password",
+    fields='<input type="password" name="password" placeholder="New password" '
+           f'autocomplete="new-password" minlength="{MIN_LENGTH}" autofocus required>'
+           '<input type="password" name="confirm" placeholder="Confirm password" '
+           f'autocomplete="new-password" minlength="{MIN_LENGTH}" required>',
+)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "claude-web-auth"
+
+    def log_message(self, fmt, *args):  # keep the journal quiet
+        pass
+
+    def client_ip(self) -> str:
+        return self.headers.get("X-Real-IP", self.client_address[0])
+
+    def session_token(self):
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == COOKIE:
+                return value
+        return None
+
+    def valid(self) -> bool:
+        if not password_is_set():
+            return False
+        token = self.session_token()
+        if not token:
+            return False
+        with LOCK:
+            expiry = SESSIONS.get(token)
+            return bool(expiry and expiry > time.time())
+
+    def send(self, code, body=b"", ctype="text/plain", headers=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def page(self, kind, error="", code=200):
+        body = PAGE.format(error=html.escape(error), **kind).encode()
+        self.send(code, body, "text/html; charset=utf-8")
+
+    def start_session(self):
+        token = secrets.token_urlsafe(32)
+        with LOCK:
+            SESSIONS[token] = time.time() + SESSION_DAYS * 86400
+            write_atomic(SESSIONS_FILE, json.dumps(SESSIONS))
+        cookie = f"{COOKIE}={token}; Path=/; Max-Age={SESSION_DAYS * 86400}; Secure; HttpOnly; SameSite=Lax"
+        self.send(302, headers={"Location": "/", "Set-Cookie": cookie})
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/_auth":
+            self.send(200 if self.valid() else 401)
+        elif path == "/login":
+            if not password_is_set():
+                self.send(302, headers={"Location": "/setup"})
+            elif self.valid():
+                self.send(302, headers={"Location": "/"})
+            else:
+                self.page(LOGIN)
+        elif path == "/setup":
+            if password_is_set():
+                self.send(302, headers={"Location": "/login"})
+            else:
+                self.page(SETUP)
+        elif path == "/logout":
+            token = self.session_token()
+            with LOCK:
+                if token and SESSIONS.pop(token, None):
+                    write_atomic(SESSIONS_FILE, json.dumps(SESSIONS))
+            self.send(302, headers={"Location": "/login",
+                                    "Set-Cookie": f"{COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"})
+        else:
+            self.send(404)
+
+    do_HEAD = do_GET
+
+    def read_form(self):
+        length = min(int(self.headers.get("Content-Length", "0") or 0), 4096)
+        return parse_qs(self.rfile.read(length).decode(errors="replace"))
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if path == "/setup":
+            self.create_password()
+        elif path == "/login":
+            self.check_login()
+        else:
+            self.send(404)
+
+    def create_password(self):
+        form = self.read_form()
+        password = form.get("password", [""])[0]
+        confirm = form.get("confirm", [""])[0]
+        with LOCK:
+            if password_is_set():  # only ever allowed once
+                self.send(302, headers={"Location": "/login"})
+                return
+            if len(password) < MIN_LENGTH:
+                self.page(SETUP, f"Use at least {MIN_LENGTH} characters.", 400)
+                return
+            if password != confirm:
+                self.page(SETUP, "The passwords don't match.", 400)
+                return
+            write_atomic(HASH_FILE, make_hash(password) + "\n")
+        self.start_session()
+
+    def check_login(self):
+        if not password_is_set():
+            self.send(302, headers={"Location": "/setup"})
+            return
+        ip = self.client_ip()
+        now = time.time()
+        with LOCK:
+            count, first = FAILS.get(ip, [0, now])
+            if now - first > 900:
+                count, first = 0, now
+        if count >= 10:
+            self.page(LOGIN, "Too many attempts. Try again in 15 minutes.", 429)
+            return
+        password = self.read_form().get("password", [""])[0]
+        if password and check_password(password):
+            with LOCK:
+                FAILS.pop(ip, None)
+            self.start_session()
+            return
+        with LOCK:
+            FAILS[ip] = [count + 1, first]
+        time.sleep(1)
+        self.page(LOGIN, "Wrong password.", 401)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
+    if cmd == "reset":
+        for path in (HASH_FILE, SESSIONS_FILE):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+        print("Password removed. The next visit to the web page asks for a new one.")
+        return
+    SESSIONS.update(load_sessions())
+    ThreadingHTTPServer(LISTEN, Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+AUTHPY
+chmod 0755 /usr/local/lib/claude-vm/claude-web-auth
+id claude-web >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin claude-web
+# Leftovers from the older browser-popup login.
+rm -f "$CONF_DIR/htpasswd" "$CONF_DIR/ws-token" "$CONF_DIR/web-password"
+
+cat > /etc/systemd/system/claude-web-auth.service <<'EOF'
+[Unit]
+Description=Claude Desktop - web login page
+After=network.target
+
+[Service]
+User=claude-web
+StateDirectory=claude-web-auth
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 /usr/local/lib/claude-vm/claude-web-auth serve
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 
 NOVNC_ROOT=/usr/share/novnc
 WEB_DIR=/usr/local/share/claude-web
@@ -317,9 +616,13 @@ function connect() {
   rfb.scaleViewport = false;
   rfb.focusOnClick = true;
   rfb.addEventListener('connect', () => { status.style.display = 'none'; rfb.focus(); });
-  rfb.addEventListener('disconnect', () => {
+  rfb.addEventListener('disconnect', async () => {
     status.textContent = 'Reconnecting…';
     status.style.display = 'flex';
+    try {
+      const r = await fetch('/', { redirect: 'manual', cache: 'no-store' });
+      if (r.type === 'opaqueredirect') { location.href = '/login'; return; }
+    } catch (_) {}
     setTimeout(connect, 2000);
   });
   // Copy in Claude -> your computer's clipboard
@@ -339,49 +642,59 @@ connect();
 </html>
 PAGE
 cat > /etc/nginx/sites-available/claude-vm <<EOF
-# Managed by claude-vm-setup. Browser access to the Claude Desktop VM.
+# Managed by claude-vm-setup. Browser access to Claude.
 server {
-    listen 80 default_server;
-    listen [::]:80 default_server;
-    return 301 https://\$host\$request_uri;
-}
-
-server {
-    listen 443 ssl default_server;
-    listen [::]:443 ssl default_server;
+    listen ${WEB_PORT} ssl default_server;
+    listen [::]:${WEB_PORT} ssl default_server;
     server_name _;
+
+    # Someone typed http:// on this port: send them to https://
+    error_page 497 =301 https://\$host:${WEB_PORT}\$request_uri;
 
     ssl_certificate     ${CONF_DIR}/tls.crt;
     ssl_certificate_key ${CONF_DIR}/tls.key;
     ssl_protocols       TLSv1.2 TLSv1.3;
 
     root ${NOVNC_ROOT};
-    index vnc.html;
 
-    auth_basic           "Claude";
-    auth_basic_user_file ${CONF_DIR}/htpasswd;
+    # Every request below needs a signed-in session; otherwise go to /login.
+    error_page 401 = @login;
+    location @login {
+        return 302 /login;
+    }
+
+    location = /_auth {
+        internal;
+        proxy_pass http://127.0.0.1:6081/_auth;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Cookie \$http_cookie;
+    }
+
+    location ~ ^/(login|logout|setup)\$ {
+        proxy_pass http://127.0.0.1:6081;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header Host \$host;
+    }
+
+    location = /claude-icon.png {
+        root ${WEB_DIR};
+    }
 
     location = / {
-        add_header Set-Cookie "claudevm=${WS_TOKEN}; Path=/; Secure; HttpOnly; SameSite=Strict" always;
+        auth_request /_auth;
         add_header Cache-Control "no-store" always;
         root ${WEB_DIR};
         try_files /index.html =404;
     }
 
-    location = /claude-icon.png {
-        alias ${WEB_DIR}/claude-icon.png;
-    }
-
     location / {
-        add_header Set-Cookie "claudevm=${WS_TOKEN}; Path=/; Secure; HttpOnly; SameSite=Strict" always;
+        auth_request /_auth;
         try_files \$uri \$uri/ =404;
     }
 
     location /websockify {
-        auth_basic off;
-        if (\$cookie_claudevm != "${WS_TOKEN}") {
-            return 401;
-        }
+        auth_request /_auth;
         proxy_pass http://127.0.0.1:6080;
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
@@ -506,8 +819,8 @@ if [[ -n "$TS_AUTHKEY" ]] || [[ "$TAILSCALE" == "yes" ]]; then
   fi
   # Valid HTTPS on the tailnet: https://<hostname>.<tailnet>.ts.net:8443/
   # Needs MagicDNS + HTTPS certificates enabled in the Tailscale admin console.
-  timeout 30 tailscale serve --bg --https=8443 https+insecure://127.0.0.1:443 >/dev/null 2>&1 ||
-    log "Tailscale HTTPS not set up (enable MagicDNS + HTTPS in the Tailscale admin console, then re-run: sudo claude-vm-setup --update)"
+  timeout 30 tailscale serve --bg --https=8443 https+insecure://127.0.0.1:${WEB_PORT} >/dev/null 2>&1 ||
+    log "Tailscale HTTPS not set up (enable MagicDNS + HTTPS in the Tailscale admin console, then re-run: claude-vm-setup --update)"
   TAILSCALE="yes"
   save_settings
 fi
@@ -517,19 +830,14 @@ fi
 # ------------------------------------------------------------------------------
 install -m 0755 "$(readlink -f "$0")" /usr/local/sbin/claude-vm-setup 2>/dev/null || true
 
-cat > /usr/local/sbin/claude-vm-passwd <<EOF
+cat > /usr/local/sbin/claude-vm-passwd <<'EOF'
 #!/usr/bin/env bash
-# Change the password for both the web desktop and the Linux user.
+# Forget the login-page password. The next visit to the page asks for a new one.
 set -euo pipefail
-[[ \$EUID -eq 0 ]] || { echo "Run as root (sudo claude-vm-passwd)"; exit 1; }
-read -rsp "New password for ${DESKTOP_USER}: " P1; echo
-read -rsp "Repeat: " P2; echo
-[[ -n "\$P1" && "\$P1" == "\$P2" ]] || { echo "Passwords empty or do not match"; exit 1; }
-echo "${DESKTOP_USER}:\$P1" | chpasswd
-printf '%s:%s\n' "${DESKTOP_USER}" "\$(openssl passwd -apr1 "\$P1")" > ${CONF_DIR}/htpasswd
-chown root:www-data ${CONF_DIR}/htpasswd; chmod 0640 ${CONF_DIR}/htpasswd
-systemctl reload nginx
-echo "Password updated."
+[[ $EUID -eq 0 ]] || { echo "Run as root"; exit 1; }
+systemctl stop claude-web-auth
+STATE_DIRECTORY=/var/lib/claude-web-auth python3 /usr/local/lib/claude-vm/claude-web-auth reset
+systemctl start claude-web-auth
 EOF
 chmod 0755 /usr/local/sbin/claude-vm-passwd
 
@@ -581,10 +889,10 @@ cat > /etc/motd <<EOF
 
   Claude Desktop
   --------------
-  Open        : https://<this-ip>/   (user: ${DESKTOP_USER})
-  Update now  : sudo claude-vm-update       (nightly: ${AUTO_UPDATE})
-  Password    : sudo claude-vm-passwd
-  Settings    : /etc/claude-vm/settings.env, then sudo claude-vm-setup --update
+  Open        : https://<this-ip>:${WEB_PORT}/
+  Update now  : claude-vm-update            (nightly: ${AUTO_UPDATE})
+  Password    : claude-vm-passwd  (forget it; set a new one in the browser)
+  Settings    : /etc/claude-vm/settings.env, then claude-vm-setup --update
   Restart     : sudo systemctl restart claude-vm-desktop
   Logs        : /var/log/claude-vm-setup.log, /var/log/claude-vm-update.log
 
@@ -600,14 +908,13 @@ if [[ "$AUTO_UPDATE" == "yes" ]]; then
 else
   systemctl disable --now claude-vm-update.timer >/dev/null 2>&1 || true
 fi
-systemctl enable claude-vm-desktop.service claude-vm-websockify.service nginx
-# On updates, leave a running desktop alone so open work isn't interrupted.
-systemctl start claude-vm-desktop.service
-systemctl restart claude-vm-websockify.service
+systemctl enable claude-vm-desktop.service claude-vm-websockify.service claude-web-auth.service nginx
+systemctl restart claude-vm-desktop.service
+systemctl restart claude-vm-websockify.service claude-web-auth.service
 systemctl restart nginx
 
 rm -f "$SECRETS_FILE" "$LEGACY_SECRET_FILE"
 touch "$DONE_MARK"
 echo "READY" > "$STATUS_FILE"
 systemctl disable claude-vm-setup.service >/dev/null 2>&1 || true
-log "Setup complete (${MODE}). Open https://<ip>/ in your browser."
+log "Setup complete (${MODE}). Open https://<ip>:${WEB_PORT}/ in your browser."

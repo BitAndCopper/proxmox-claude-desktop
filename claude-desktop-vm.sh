@@ -178,6 +178,7 @@ TAGS="claude;ai"
 AUTO_UPDATE="yes"
 DEV_TOOLS="yes"
 TS_AUTHKEY=""
+WEB_PORT="8484"
 MOUNT_TYPE="none"
 MOUNT_SOURCE=""
 SMB_USER=""
@@ -209,8 +210,8 @@ ask() { # ask <title> <prompt> <default>
 }
 
 if whiptail --backtitle "Proxmox VE Helper Scripts" --title "Settings" --yesno \
-  "Use default settings?\n\n  VM ID: ${VMID}\n  Hostname: ${HN}\n  CPU: ${CORES} cores (type host)\n  RAM: ${RAM} MiB\n  Disk: ${DISK}\n  Network: ${BRIDGE}, DHCP\n  Screen: ${GEOMETRY} (resizes to your browser)\n  Tags: ${TAGS}\n  Nightly updates: on\n  Claude Code CLI + dev tools: on\n  Tailscale / NAS folder: off (set in Advanced)" \
-  22 70 --yes-button "Default" --no-button "Advanced"; then
+  "Use default settings?\n\n  VM ID: ${VMID}\n  Hostname: ${HN}\n  CPU: ${CORES} cores (type host)\n  RAM: ${RAM} MiB\n  Disk: ${DISK}\n  Network: ${BRIDGE}, DHCP\n  Screen: ${GEOMETRY} (resizes to your browser)\n  Tags: ${TAGS}\n  Web page: https://<ip>:${WEB_PORT}/\n  Nightly updates: on\n  Claude Code CLI + dev tools: on\n  Tailscale / NAS folder: off (set in Advanced)" \
+  23 70 --yes-button "Default" --no-button "Advanced"; then
   :
 else
   VMID=$(ask "VM ID" "Virtual machine ID" "$VMID") || exit 0
@@ -223,6 +224,7 @@ else
   IPCONFIG=$(ask "IP address" "ip=dhcp, or a static address like: ip=192.168.1.50/24,gw=192.168.1.1" "$IPCONFIG") || exit 0
   GEOMETRY=$(ask "Screen" "Starting desktop size (it follows your browser window)" "$GEOMETRY") || exit 0
   TAGS=$(ask "Tags" "Proxmox tags, separated by ; (letters, numbers, - and _)" "$TAGS") || exit 0
+  WEB_PORT=$(ask "Web port" "Port for the web page (https://<ip>:PORT/)" "$WEB_PORT") || exit 0
   if whiptail --backtitle "Proxmox VE Helper Scripts" --title "Updates" --yesno \
     "Install Debian, Claude Desktop and Claude Code updates automatically every night (around 4 AM VM time)?" 9 70; then
     AUTO_UPDATE="yes"
@@ -269,6 +271,8 @@ fi
 # Proxmox tags: lowercase, split on ; , or spaces, keep only valid characters.
 TAGS="$(tr 'A-Z,' 'a-z;' <<<"$TAGS" | tr ' ' ';' | tr -cd 'a-z0-9_;+.-' | sed 's/;;*/;/g; s/^;//; s/;$//')"
 [[ -n "$TAGS" ]] || TAGS="claude"
+[[ "$WEB_PORT" =~ ^[0-9]+$ && "$WEB_PORT" -ge 1 && "$WEB_PORT" -le 65535 && "$WEB_PORT" != "8443" ]] ||
+  { msg_error "Web port must be 1-65535 (8443 is used by the Tailscale address)."; exit 1; }
 
 pick_storage
 msg_ok "Using storage ${BL}${STORAGE}${CL}"
@@ -308,13 +312,12 @@ cp "$CACHE_FILE" "$WORK_FILE"
 GUEST_SETUP="${WORK_DIR}/claude-vm-setup"
 get_guest_setup "$GUEST_SETUP"
 
-PASSWORD="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 16)"
 TAILSCALE="no"
 [[ -n "$TS_AUTHKEY" ]] && TAILSCALE="yes"
 umask 077
-write_env "${WORK_DIR}/secrets" PASSWORD TS_AUTHKEY SMB_PASSWORD
+write_env "${WORK_DIR}/secrets" TS_AUTHKEY SMB_PASSWORD
 umask 022
-write_env "${WORK_DIR}/settings.env" DESKTOP_USER GEOMETRY AUTO_UPDATE DEV_TOOLS TAILSCALE MOUNT_TYPE MOUNT_SOURCE SMB_USER
+write_env "${WORK_DIR}/settings.env" DESKTOP_USER GEOMETRY AUTO_UPDATE DEV_TOOLS TAILSCALE MOUNT_TYPE MOUNT_SOURCE SMB_USER WEB_PORT
 
 cat > "${WORK_DIR}/claude-vm-setup.service" <<EOF
 [Unit]
@@ -354,7 +357,7 @@ NET="virtio,bridge=${BRIDGE}"
 [[ -n "$VLAN" ]] && NET+=",tag=${VLAN}"
 qm create "$VMID" \
   --name "$HN" \
-  --description "Claude Desktop (official Linux beta) with browser access. Open https://<vm-ip>/ · https://github.com/BitAndCopper/proxmox-claude-desktop" \
+  --description "Claude Desktop (official Linux beta) with browser access. Open https://<vm-ip>:${WEB_PORT}/ · https://github.com/BitAndCopper/proxmox-claude-desktop" \
   --tags "$TAGS" \
   --machine q35 --bios ovmf --ostype l26 \
   --cpu "$CPU_TYPE" --cores "$CORES" --memory "$RAM" \
@@ -403,25 +406,21 @@ if [[ -n "$VM_IP" ]]; then
 fi
 
 # ---------------------------------------------------------------- summary
-URL="https://${VM_IP:-<vm-ip>}/"
+URL="https://${VM_IP:-<vm-ip>}:${WEB_PORT}/"
 echo
 echo -e "${BOLD}${GN}${APP} created${CL}"
 echo -e "  VM ID     : ${BL}${VMID}${CL}  (${HN})"
 echo -e "  Open      : ${BL}${URL}${CL}"
-echo -e "  User      : ${BL}${DESKTOP_USER}${CL}"
-echo -e "  Password  : ${BL}${PASSWORD}${CL}"
 echo
 if [[ "$SETUP_STATE" != "ready" ]]; then
   echo -e "  ${YW}The first boot installs the desktop and Claude (about 10 minutes)."
   echo -e "  Progress: ${BL}qm guest exec ${VMID} -- tail -n 20 /var/log/claude-vm-setup.log${CL}"
 fi
-echo -e "  ${YW}Your browser will warn about the self-signed certificate; accept it once.${CL}"
+echo -e "  ${YW}Your browser will warn about the self-signed certificate; accept it once."
+echo -e "  The first visit asks you to create your password.${CL}"
 if [[ -n "$TS_AUTHKEY" ]]; then
   echo -e "  Tailscale : ${BL}https://${HN}.<your-tailnet>.ts.net:8443/${CL} (needs MagicDNS + HTTPS on in Tailscale)"
 fi
 [[ "$MOUNT_TYPE" != "none" ]] && echo -e "  Projects  : ${BL}${MOUNT_SOURCE}${CL} mounted at ~/Projects"
-echo -e "  Update    : re-run this script and pick ${BL}Update${CL}, or ${BL}sudo claude-vm-update${CL} in the VM"
-echo
-echo -e "  ${BOLD}Save the password now, it is not stored on the host.${CL}"
-echo -e "  Change it later inside the VM with: ${BL}sudo claude-vm-passwd${CL}"
+echo -e "  Update    : re-run this script and pick ${BL}Update${CL}, or ${BL}claude-vm-update${CL} in the VM"
 echo
