@@ -22,6 +22,7 @@ Choose **Create a new Claude container**, then **Default** or **Advanced**.
 | --- | --- | --- |
 | Container | next free ID, hostname `claude`, 2 cores, 4 GiB RAM, 12 GB disk, unprivileged | change all of these, VLAN, static IP |
 | Proxmox tags | `claude;ai` | set your own |
+| Web port | `8484` | pick another |
 | Nightly updates | on | turn off |
 | Claude Code CLI + dev tools | off | turn on (git, Node.js, Python, build tools) |
 | Tailscale | off | paste an auth key to join your tailnet |
@@ -29,8 +30,9 @@ Choose **Create a new Claude container**, then **Default** or **Advanced**.
 
 It downloads the Debian 13 container template, creates the container, installs
 [Claude Desktop](https://code.claude.com/docs/en/desktop-linux) from Anthropic's
-apt repository (the signing key fingerprint is checked), and prints the address
-and a generated password. Takes about 3 to 8 minutes.
+apt repository (the signing key fingerprint is checked), and prints the address.
+Takes about 3 to 8 minutes. Nothing to type in the command line: you set your
+password in the browser.
 
 ### Need Cowork? Use the VM version
 
@@ -47,11 +49,16 @@ virtualization on the host (see [Cowork](#cowork)).
 
 ## Use it
 
-Open `https://<ip>/` in any browser, accept the self-signed certificate warning
-once, and log in as user `claude` with the password the script printed. The
-tab shows Claude, filling the whole window.
+Open `https://<ip>:8484/` in any browser and accept the self-signed certificate
+warning once.
 
-- **First sign-in:** Claude opens a browser window for the sign-in. When it's
+- **First visit:** a welcome page asks you to create your password (like
+  Pi-hole or Homarr's first-run setup). Do this right after installing, since
+  whoever opens the page first sets it.
+- **After that:** a login page asks for the password, then the tab shows
+  Claude, filling the whole window. You stay logged in for 30 days per browser.
+
+- **First Claude sign-in:** Claude opens a browser window for the sign-in. When it's
   done and you're back in Claude, close that browser with **Ctrl+Q**. The
   sign-in is kept, so you only do this once.
 - Claude keeps running when you close the tab, and starts by itself after a
@@ -67,8 +74,8 @@ Only what's needed to show Claude in a browser, with nothing else on screen:
 - Claude Desktop itself
 - a virtual screen (TigerVNC, only reachable from inside the container) with a
   tiny window manager that keeps Claude full-screen
-- nginx + a small web page that shows that screen in your browser (HTTPS and
-  password)
+- nginx + a small web page that shows that screen in your browser, and a tiny
+  login service for the password page (HTTPS)
 
 Firefox is installed only for the one-time sign-in and isn't running otherwise.
 
@@ -85,7 +92,7 @@ Firefox is installed only for the one-time sign-in and isn't running otherwise.
 
 Create an auth key at login.tailscale.com > Settings > Keys and paste it in
 Advanced settings (or when updating). Claude joins your tailnet under its
-hostname, so you can open `https://<tailscale-ip>/` from your phone or laptop
+hostname, so you can open `https://<tailscale-ip>:8484/` from your phone or laptop
 anywhere, without opening ports on your router. The script gives the container
 access to `/dev/net/tun` for this.
 
@@ -113,14 +120,14 @@ proper certificate. Claude keeps its own password, so the proxy only needs to
 forward traffic and allow websockets.
 
 **Nginx Proxy Manager:** add a Proxy Host for e.g. `claude.example.com`,
-scheme `https`, forward host = Claude's IP, port `443`, turn on **Websockets
+scheme `https`, forward host = Claude's IP, port `8484`, turn on **Websockets
 Support**, and request a Let's Encrypt certificate on the SSL tab.
 
 **Caddy:**
 
 ```caddy
 claude.example.com {
-    reverse_proxy https://<claude-ip> {
+    reverse_proxy https://<claude-ip>:8484 {
         transport http {
             tls_insecure_skip_verify
         }
@@ -129,7 +136,7 @@ claude.example.com {
 ```
 
 **Traefik:** a router for your host with a service pointing at
-`https://<claude-ip>:443` and a `serversTransport` with `insecureSkipVerify: true`.
+`https://<claude-ip>:8484` and a `serversTransport` with `insecureSkipVerify: true`.
 
 ## Cowork
 
@@ -151,7 +158,7 @@ Run inside the container (`pct enter <id>`) or VM:
 | Command / file | What it does |
 | --- | --- |
 | `claude-vm-update` | Update Debian and Claude Desktop now |
-| `claude-vm-passwd` | Change the web password |
+| `claude-vm-passwd` | Forget the web password; the next visit asks for a new one |
 | `claude-vm-setup --update` | Re-apply settings from `/etc/claude-vm/settings.env` |
 | `systemctl restart claude-vm-desktop` | Restart Claude |
 | `/var/log/claude-vm-setup.log` | Setup log |
@@ -161,13 +168,14 @@ From the Proxmox host: `pct exec <id> -- claude-vm-update` (container) or
 
 ## Security notes
 
-- Access is HTTPS with a password. The screen Claude draws on is only reachable
-  from inside the container.
+- Access is HTTPS with a login page. The password is stored only as a salted
+  hash, wrong guesses are slowed down and locked out after 10 tries, and the
+  screen Claude draws on is only reachable from inside the container.
 - **Don't port-forward it to the internet.** Use Tailscale (above), WireGuard,
   or an identity-aware proxy (Cloudflare Access, Authentik) for outside access.
   Anyone with the password controls your Claude.
-- The keyring that keeps you signed in has an empty password so it can unlock
-  on its own; the web password is what protects access. Your Claude sign-in
+- The keyring that keeps Claude signed in has no password of its own, so it
+  never pops up asking for one; the login page is what protects access. Your Claude sign-in
   token is on the container disk, so treat backups as sensitive.
 
 ## Limitations
