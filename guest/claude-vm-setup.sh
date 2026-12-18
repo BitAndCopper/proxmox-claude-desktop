@@ -155,7 +155,7 @@ if dpkg -s xfce4-session >/dev/null 2>&1; then
 fi
 "${APT[@]}" install --no-install-recommends \
   tigervnc-standalone-server novnc websockify nginx \
-  matchbox-window-manager x11-xserver-utils xauth dbus-x11 at-spi2-core xdg-utils \
+  matchbox-window-manager x11-xserver-utils xauth dbus-x11 at-spi2-core xdg-utils xdotool \
   gnome-keyring libsecret-1-0 \
   firefox-esr \
   fonts-dejavu fonts-noto-core fonts-noto-color-emoji adwaita-icon-theme
@@ -196,6 +196,7 @@ exec dbus-run-session -- bash -c '
   export GNOME_KEYRING_CONTROL
   xsetroot -solid "#262624" 2>/dev/null || true
   matchbox-window-manager -use_titlebar no -use_cursor yes &
+  claude-vm-keepvisible &
   while true; do
     claude-desktop --password-store=gnome-libsecret
     sleep 2
@@ -203,6 +204,25 @@ exec dbus-run-session -- bash -c '
 '
 SESSION
 chmod 0755 /usr/local/bin/claude-vm-session
+
+# Safety net: if Claude's window is ever minimised or closed (it keeps running
+# in the background), bring it straight back. Running claude-desktop again
+# just shows the existing window.
+cat > /usr/local/bin/claude-vm-keepvisible <<'KEEP'
+#!/usr/bin/env bash
+CLASS=com.anthropic.claude
+while sleep 2; do
+  main=$(pgrep -o -u "$(id -u)" -x claude-desktop) || continue
+  age=$(ps -o etimes= -p "$main" 2>/dev/null | tr -d ' ')
+  [[ -n "$age" && "$age" -gt 20 ]] || continue          # still starting up
+  xdotool search --onlyvisible --class "$CLASS" >/dev/null 2>&1 && continue
+  sleep 1
+  xdotool search --onlyvisible --class "$CLASS" >/dev/null 2>&1 && continue
+  timeout 20 claude-desktop --password-store=gnome-libsecret >/dev/null 2>&1 &
+  sleep 5
+done
+KEEP
+chmod 0755 /usr/local/bin/claude-vm-keepvisible
 
 cat > /etc/systemd/system/claude-vm-desktop.service <<EOF
 [Unit]
@@ -598,12 +618,15 @@ cat > "$WEB_DIR/index.html" <<'PAGE'
 <style>
   html, body { margin: 0; height: 100%; background: #262624; overflow: hidden; }
   #screen { width: 100%; height: 100%; }
+  /* Covers Claude's own minimise / maximise / close buttons (top right). */
+  #cover { position: fixed; top: 0; right: 0; width: 128px; height: 46px; z-index: 10; display: none; }
   #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
             color: #c2c0b6; font: 15px system-ui, sans-serif; pointer-events: none; }
 </style>
 </head>
 <body>
 <div id="screen"></div>
+<div id="cover"></div>
 <div id="status">Connecting to Claude…</div>
 <script type="module">
 import RFB from './core/rfb.js';
@@ -615,7 +638,11 @@ function connect() {
   rfb.resizeSession = true;   // the Claude window follows the size of this tab
   rfb.scaleViewport = false;
   rfb.focusOnClick = true;
-  rfb.addEventListener('connect', () => { status.style.display = 'none'; rfb.focus(); });
+  rfb.addEventListener('connect', () => {
+    status.style.display = 'none';
+    document.getElementById('cover').style.display = 'block';
+    rfb.focus();
+  });
   rfb.addEventListener('disconnect', async () => {
     status.textContent = 'Reconnecting…';
     status.style.display = 'flex';
@@ -636,6 +663,18 @@ window.addEventListener('focus', pushClipboard);
 document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') pushClipboard();
 }, true);
+// Paint the cover in the colour of Claude's title bar so the buttons vanish.
+const cover = document.getElementById('cover');
+cover.addEventListener('mousedown', (e) => e.stopPropagation(), true);
+setInterval(() => {
+  const canvas = document.querySelector('#screen canvas');
+  if (!canvas || !canvas.width) return;
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const [r, g, b] = ctx.getImageData(Math.max(0, canvas.width - 140), 4, 1, 1).data;
+    cover.style.background = `rgb(${r}, ${g}, ${b})`;
+  } catch (_) {}
+}, 1000);
 connect();
 </script>
 </body>
