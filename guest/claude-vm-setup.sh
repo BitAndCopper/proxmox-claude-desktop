@@ -619,14 +619,14 @@ cat > "$WEB_DIR/index.html" <<'PAGE'
   html, body { margin: 0; height: 100%; background: #262624; overflow: hidden; }
   #screen { width: 100%; height: 100%; }
   /* Covers Claude's own minimise / maximise / close buttons (top right). */
-  #cover { position: fixed; top: 0; right: 0; width: 128px; height: 46px; z-index: 10; display: none; }
+  #cover { position: fixed; top: 0; right: 0; width: 124px; height: 42px; z-index: 10; display: none; }
   #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
             color: #c2c0b6; font: 15px system-ui, sans-serif; pointer-events: none; }
 </style>
 </head>
 <body>
 <div id="screen"></div>
-<div id="cover"></div>
+<canvas id="cover" width="124" height="42"></canvas>
 <div id="status">Connecting to Claude…</div>
 <script type="module">
 import RFB from './core/rfb.js';
@@ -663,18 +663,25 @@ window.addEventListener('focus', pushClipboard);
 document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') pushClipboard();
 }, true);
-// Paint the cover in the colour of Claude's title bar so the buttons vanish.
+// Hide Claude's minimise / maximise / close buttons. Each row of the cover
+// copies the pixel just left of the buttons, so the title bar (and any line
+// under it) carries on to the edge as if the buttons were never there.
 const cover = document.getElementById('cover');
+const coverCtx = cover.getContext('2d');
 cover.addEventListener('mousedown', (e) => e.stopPropagation(), true);
-setInterval(() => {
+function paintCover() {
   const canvas = document.querySelector('#screen canvas');
-  if (!canvas || !canvas.width) return;
+  if (!canvas || !canvas.width || canvas.width < 400) return;
   try {
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    const [r, g, b] = ctx.getImageData(Math.max(0, canvas.width - 140), 4, 1, 1).data;
-    cover.style.background = `rgb(${r}, ${g}, ${b})`;
+    const src = canvas.getContext('2d', { willReadFrequently: true });
+    const col = src.getImageData(canvas.width - cover.width - 4, 0, 1, cover.height).data;
+    for (let y = 0; y < cover.height; y++) {
+      coverCtx.fillStyle = `rgb(${col[y * 4]}, ${col[y * 4 + 1]}, ${col[y * 4 + 2]})`;
+      coverCtx.fillRect(0, y, cover.width, 1);
+    }
   } catch (_) {}
-}, 1000);
+}
+setInterval(paintCover, 300);
 connect();
 </script>
 </body>
