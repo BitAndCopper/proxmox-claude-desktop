@@ -103,6 +103,23 @@ If **MagicDNS** and **HTTPS certificates** are on in your Tailscale admin
 console, it also serves a real certificate at
 `https://<hostname>.<your-tailnet>.ts.net:8443/` (no browser warning).
 
+## TPM (security chip)
+
+Claude Desktop uses a TPM to link the computer it runs on to your threads. If
+the Proxmox host has one (`/dev/tpmrm0`), new containers get access to it by
+default. Advanced settings can turn that off, and **Update or repair an
+existing one** offers to add it to older containers.
+
+- No `/dev/tpmrm0` on the host? Turn on the TPM in the BIOS (Intel PTT or AMD
+  fTPM), reboot, then run the update.
+- Say no if the host uses its TPM to unlock encrypted disks, because the
+  container talks to the same chip.
+- The container may not start on a host without a TPM, for example after
+  restoring a backup elsewhere. Remove the line with
+  `pct set <id> --delete dev0` (check the number with `pct config <id>`).
+
+This applies to the container version only.
+
 ## Shared folder
 
 In Advanced settings you can give a folder on the Proxmox host (for example a
