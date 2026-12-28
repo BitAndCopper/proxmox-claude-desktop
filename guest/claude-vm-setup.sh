@@ -904,6 +904,8 @@ if [[ "${1:-}" != "--auto" ]]; then
 fi
 EOF
 chmod 0755 /usr/local/sbin/claude-vm-update
+# Short name, as in other Proxmox helper scripts.
+ln -sf claude-vm-update /usr/local/sbin/update
 
 cat > /etc/systemd/system/claude-vm-update.service <<'EOF'
 [Unit]
@@ -936,7 +938,7 @@ cat > /etc/motd <<EOF
   Claude Desktop
   --------------
   Open        : https://<this-ip>:${WEB_PORT}/
-  Update now  : claude-vm-update            (nightly: ${AUTO_UPDATE})
+  Update now  : update                      (nightly: ${AUTO_UPDATE})
   Password    : claude-vm-passwd  (forget it; set a new one in the browser)
   Settings    : /etc/claude-vm/settings.env, then claude-vm-setup --update
   Restart     : sudo systemctl restart claude-vm-desktop
