@@ -655,14 +655,41 @@ function connect() {
   // Copy in Claude -> your computer's clipboard
   rfb.addEventListener('clipboard', (e) => { navigator.clipboard?.writeText(e.detail.text).catch(() => {}); });
 }
-// Your computer's clipboard -> Claude (when the tab gets focus, or on Ctrl/Cmd+V)
+// Your computer's clipboard -> Claude when the tab gets focus. Needs the
+// browser's clipboard permission; keeps Shift+Insert and menu pastes current.
 async function pushClipboard() {
   try { const t = await navigator.clipboard.readText(); if (t && rfb) rfb.clipboardPasteFrom(t); } catch (_) {}
 }
 window.addEventListener('focus', pushClipboard);
-document.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') pushClipboard();
-}, true);
+// Ctrl/Cmd+V: keep the keystroke from noVNC so the browser raises its own paste
+// event, which carries the text without any permission. Hand the text over
+// first and press Ctrl+V in Claude after it, or Claude pastes before it arrives.
+let ctrlHeld = false, shiftHeld = false;
+for (const type of ['keydown', 'keyup']) {
+  window.addEventListener(type, (e) => {
+    ctrlHeld = e.ctrlKey;
+    shiftHeld = e.shiftKey;
+    if (type === 'keydown' && (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'v') {
+      e.stopImmediatePropagation();
+    }
+  }, true);
+}
+window.addEventListener('blur', () => { ctrlHeld = shiftHeld = false; });
+document.addEventListener('paste', (e) => {
+  e.preventDefault();
+  if (!rfb) return;
+  const text = e.clipboardData?.getData('text/plain');
+  if (text) rfb.clipboardPasteFrom(text);
+  const shift = shiftHeld;    // Ctrl+Shift+V stays Ctrl+Shift+V
+  setTimeout(() => {
+    rfb.sendKey(0xffeb, 'MetaLeft', false);
+    rfb.sendKey(0xffe3, 'ControlLeft', true);
+    if (shift) rfb.sendKey(0xffe1, 'ShiftLeft', true);
+    rfb.sendKey(shift ? 0x56 : 0x76, 'KeyV');
+    if (shift && !shiftHeld) rfb.sendKey(0xffe1, 'ShiftLeft', false);
+    if (!ctrlHeld) rfb.sendKey(0xffe3, 'ControlLeft', false);
+  }, 200);
+});
 // Hide Claude's minimise / maximise / close buttons. Each row of the cover
 // copies the pixel just left of the buttons, so the title bar (and any line
 // under it) carries on to the edge as if the buttons were never there.
