@@ -67,8 +67,9 @@ warning once.
 - Claude keeps running when you close the tab, and starts by itself after a
   reboot. If it ever quits, it starts again automatically.
 - The Claude window follows the size of your browser tab.
-- Copy and paste work between your computer and Claude (allow clipboard access
-  if the browser asks).
+- Text copy and paste work between your computer and Claude with **Ctrl+C** and
+  **Ctrl+V** (allow clipboard access if the browser asks). Images can't be
+  pasted this way.
 
 ## What runs in the container
 
