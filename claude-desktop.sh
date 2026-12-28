@@ -19,6 +19,7 @@ set -Eeuo pipefail
 REPO_RAW="${REPO_RAW:-https://raw.githubusercontent.com/BitAndCopper/proxmox-claude-desktop/main}"
 APP="Claude Desktop"
 MARKER="proxmox-claude-desktop"
+TPM_DEV="/dev/tpmrm0"
 
 # ---------------------------------------------------------------- look & feel
 YW=$'\033[33m'; GN=$'\033[1;92m'; RD=$'\033[01;31m'; BL=$'\033[36m'; BOLD=$'\033[1m'; CL=$'\033[m'
@@ -94,6 +95,26 @@ enable_tun() {
   return 0
 }
 
+# Claude Desktop uses the TPM (security chip) to link this computer to threads.
+has_tpm() { # has_tpm <ctid>: is the host's TPM already passed through?
+  local cfg
+  cfg="$(pct config "$1")"
+  [[ "$cfg" == *"$TPM_DEV"* ]]
+}
+
+# Lets the container's Claude user open the host's TPM. Applies on the next
+# start. Returns 0 if changed; never fatal, because Claude also runs without it.
+enable_tpm() { # enable_tpm <ctid> <uid> <gid> (IDs as seen in the container)
+  local cfg n=0
+  has_tpm "$1" && return 1
+  cfg="$(pct config "$1")"
+  while grep -q "^dev${n}:" <<<"$cfg"; do n=$((n + 1)); done
+  if ! pct set "$1" "--dev${n}" "${TPM_DEV},uid=${2},gid=${3},mode=0660" >/dev/null; then
+    msg_warn "Could not give the container access to the TPM (it may need a newer Proxmox VE). Continuing without it."
+    return 1
+  fi
+}
+
 wait_for_network() {
   # shellcheck disable=SC2016  # runs inside the container
   pct exec "$1" -- bash -c 'for _ in $(seq 1 90); do getent hosts deb.debian.org >/dev/null && exit 0; sleep 2; done; exit 1'
@@ -121,6 +142,8 @@ header
 command -v pct >/dev/null 2>&1 || { msg_error "This does not look like a Proxmox VE host (pct not found)."; exit 1; }
 [[ "$(dpkg --print-architecture)" == "amd64" ]] || { msg_error "Only amd64 Proxmox hosts are supported."; exit 1; }
 command -v whiptail >/dev/null 2>&1 || apt-get install -y whiptail >/dev/null
+
+TPM_PROMPT="Give Claude access to this server's TPM (security chip)?\n\nClaude uses it to link this computer to threads. Choose No if the server uses its TPM to unlock encrypted disks."
 
 # ---------------------------------------------------------------- update mode
 pick_ct() { # pick_ct <prompt>: prints the chosen Claude container ID
@@ -151,18 +174,34 @@ reset_password() {
 }
 
 update_existing() {
-  local uid
+  local uid user ids add_tpm="no" reboot="no"
   uid=$(pick_ct "Which container should be updated?") || exit 0
 
   TS_AUTHKEY=$(whiptail --backtitle "$BT" --title "Tailscale (optional)" --passwordbox \
     "To join your tailnet now, paste a Tailscale auth key. Leave empty to skip." 10 70 3>&1 1>&2 2>&3) || exit 0
 
+  if [[ -c "$TPM_DEV" ]] && ! has_tpm "$uid" &&
+    whiptail --backtitle "$BT" --title "TPM" --yesno "$TPM_PROMPT\n\nThis restarts the container." 14 74; then
+    add_tpm="yes"
+  fi
+
   if [[ -n "$TS_AUTHKEY" ]] && enable_tun "$uid"; then
-    msg_info "Allowing Tailscale networking (restarts the container)"
-    pct reboot "$uid" >/dev/null 2>&1 || { pct stop "$uid" && pct start "$uid"; }
+    reboot="yes"
   fi
   if [[ "$(pct status "$uid" | awk '{print $2}')" != "running" ]]; then
     pct start "$uid"
+    [[ "$add_tpm" == "yes" ]] || reboot="no"  # this start already applied it
+  fi
+  if [[ "$add_tpm" == "yes" ]]; then
+    # shellcheck disable=SC2016  # runs inside the container
+    user=$(pct exec "$uid" -- bash -c '. /etc/claude-vm/settings.env 2>/dev/null; echo "${DESKTOP_USER:-claude}"')
+    ids=$(pct exec "$uid" -- bash -c 'id -u "$1" && id -g "$1"' _ "$user" | tr '\n' ' ') || ids="1000 1000"
+    # shellcheck disable=SC2086  # two numbers: uid and gid
+    if enable_tpm "$uid" $ids; then reboot="yes"; fi
+  fi
+  if [[ "$reboot" == "yes" ]]; then
+    msg_info "Restarting the container to apply the new device access"
+    pct reboot "$uid" >/dev/null 2>&1 || { pct stop "$uid" && pct start "$uid"; }
   fi
   wait_for_network "$uid"
 
@@ -204,14 +243,16 @@ AUTO_UPDATE="yes"
 DEV_TOOLS="no"
 TS_AUTHKEY=""
 WEB_PORT="8484"
+TPM="no"
+[[ -c "$TPM_DEV" ]] && TPM="yes"
 HOST_FOLDER=""
 MOUNT_TYPE="none"
 MOUNT_SOURCE=""
 SMB_USER=""
 
 if whiptail --backtitle "$BT" --title "Settings" --yesno \
-  "Use default settings?\n\n  Container ID: ${CTID}\n  Hostname: ${HN}\n  CPU: ${CORES} cores   RAM: ${RAM} MiB   Disk: ${DISK} GB\n  Network: ${BRIDGE}, DHCP\n  Tags: ${TAGS}\n  Web page: https://<ip>:${WEB_PORT}/\n  Nightly updates: on\n  Claude Code CLI + dev tools: off\n  Tailscale / shared folder: off (set in Advanced)" \
-  20 70 --yes-button "Default" --no-button "Advanced"; then
+  "Use default settings?\n\n  Container ID: ${CTID}\n  Hostname: ${HN}\n  CPU: ${CORES} cores   RAM: ${RAM} MiB   Disk: ${DISK} GB\n  Network: ${BRIDGE}, DHCP\n  Tags: ${TAGS}\n  Web page: https://<ip>:${WEB_PORT}/\n  Nightly updates: on\n  TPM access: ${TPM}\n  Claude Code CLI + dev tools: off\n  Tailscale / shared folder: off (set in Advanced)" \
+  21 70 --yes-button "Default" --no-button "Advanced"; then
   :
 else
   CTID=$(ask "Container ID" "Container ID" "$CTID") || exit 0
@@ -238,6 +279,9 @@ else
     DEV_TOOLS="yes"
   else
     DEV_TOOLS="no"
+  fi
+  if [[ "$TPM" == "yes" ]] && ! whiptail --backtitle "$BT" --title "TPM" --yesno "$TPM_PROMPT" 12 74; then
+    TPM="no"
   fi
   TS_AUTHKEY=$(whiptail --backtitle "$BT" --title "Tailscale (optional)" --passwordbox \
     "Paste a Tailscale auth key to reach Claude from anywhere without opening ports.\nCreate one at login.tailscale.com > Settings > Keys. Leave empty to skip." 11 74 3>&1 1>&2 2>&3) || exit 0
@@ -311,6 +355,8 @@ pct create "$CTID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE}" \
 CT_CREATED="yes"
 [[ -n "$HOST_FOLDER" ]] && pct set "$CTID" --mp0 "${HOST_FOLDER},mp=/mnt/projects" >/dev/null
 [[ -n "$TS_AUTHKEY" ]] && { enable_tun "$CTID" || true; }
+# The setup creates Claude's user first, so it gets uid/gid 1000.
+[[ "$TPM" == "yes" ]] && { enable_tpm "$CTID" 1000 1000 || true; }
 msg_ok "Created container ${CTID}"
 
 msg_info "Starting container and waiting for network"
