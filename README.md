@@ -89,7 +89,7 @@ Firefox is installed only for the one-time sign-in and isn't running otherwise.
   `/var/log/claude-vm-update.log`.
 - **From Proxmox:** run the install command again and choose **Update or
   repair an existing one**. You can also add Tailscale this way.
-- **Inside the container:** `claude-vm-update`.
+- **Inside the container:** type `update` (short for `claude-vm-update`).
 
 ## Tailscale
 
@@ -160,7 +160,7 @@ Run inside the container (`pct enter <id>`) or VM:
 
 | Command / file | What it does |
 | --- | --- |
-| `claude-vm-update` | Update Debian and Claude Desktop now |
+| `update` (or `claude-vm-update`) | Update Debian and Claude Desktop now |
 | `claude-vm-passwd` | Forget the web password; the next visit asks for a new one |
 | `claude-vm-setup --update` | Re-apply settings from `/etc/claude-vm/settings.env` |
 | `systemctl restart claude-vm-desktop` | Restart Claude |
